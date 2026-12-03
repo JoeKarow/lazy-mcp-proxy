@@ -12,5 +12,9 @@ _Avoid_: child, instance
 One client's connection to one Server, from its `initialize` until it ends. A Session outlives Backend restarts and reaps, but not a proxy restart. A Session never keeps a Backend running.
 _Avoid_: connection, client (for the session itself)
 
+**In flight**
+The state of work a Backend still owes or is owed. This covers a request sent to the Backend and not yet answered (a cancelled request stays In flight for a short grace period), and a Backend's request to a Session that has not been answered yet. A Backend is idle only when nothing is In flight.
+_Avoid_: pending, active, busy
+
 **Session expiry**
 The end of a Session that has gone an hour with no request and no open stream. An expired Session ends the same way as one the client closes: its unfinished work is cancelled.

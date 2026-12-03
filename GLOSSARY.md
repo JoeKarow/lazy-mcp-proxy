@@ -5,8 +5,20 @@ A named entry in the proxy's server config. Clients reach it at its own endpoint
 _Avoid_: backend (for the config entry), MCP server (ambiguous)
 
 **Backend**
-The running process for a Server. There is at most one per Server, shared by every Session on that Server. It is started on demand and stopped when idle.
+The running process for a Server. There is at most one per Server, shared by every Session on that Server. It is started on demand and reaped when idle, unless its Server is Resident.
 _Avoid_: child, instance
+
+**Resident**
+A Server whose Backend is started when the proxy starts, never reaped, and brought back after a crash without waiting for a request.
+_Avoid_: always-on, eager, pinned
+
+**Start**
+Bringing up a Backend until it can take a request: launching it, initialising it and restoring what the proxy remembers for it. A Refresh follows a Start but is not part of it. Callers that need a Backend at the same time share one Start. After repeated failed Starts, further attempts wait for a growing delay.
+_Avoid_: boot, spawn (for the whole sequence), wake
+
+**Reap**
+Stopping a Backend because nothing has been In flight for the Server's idle time. A reaped Backend starts again on the next request that needs it.
+_Avoid_: kill, sleep, snooze
 
 **Session**
 One client's connection to one Server, from its `initialize` until it ends. A Session outlives Backend restarts and reaps, but not a proxy restart. A Session never keeps a Backend running.

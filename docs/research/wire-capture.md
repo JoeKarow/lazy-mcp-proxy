@@ -24,7 +24,7 @@ Capture for [Capture what Claude Code and Claude Desktop send on the wire](https
   - chat: `{elicitation:{form:{},url:{}}, extensions:{"io.modelcontextprotocol/ui":{mimeTypes:["text/html;profile=mcp-app"]}}}`
   - agent mode: `{roots:{listChanged:true}, extensions:{"io.modelcontextprotocol/ui":…}}`, and it sends `notifications/roots/list_changed` ~2 s after connecting.
 - Each session sends `notifications/initialized`, opens the GET stream, then `tools/list`.
-- **`list_changed`:** pushed on both GET streams. The chat session re-sent `tools/list` immediately and got the new list; agent mode did not re-list. **But the model never saw the new tool**: an open chat and a fresh chat both still saw only `echo`, and the chat's "refresh" sent no request. Desktop takes a tool snapshot at connect time; only a restart changes what the model sees.
+- **`list_changed`:** pushed on both GET streams. The chat session re-sent `tools/list` immediately and got the new list; agent mode did not re-list. **But the model never saw the new tool.** Both chats tested (one already open, one new) were claude.ai chats reaching the server through Desktop's `remote-devices` bridge ([shared chat](https://claude.ai/share/440e8336-a479-4cb9-8e16-69209a083502)). The model's "Refreshed tools" step was a `refresh tools` call with `{"server": "remote-devices"}`: it returned only `echo` and sent no request to the stub. So the tool set the model sees is a snapshot held above the shim, taken at connect time, and only a Desktop restart changed it in this test. Not tested: whether some other Desktop path picks up the re-list.
 
 ### 3. `sampling`
 
@@ -41,6 +41,6 @@ Neither client offers it. Claude Code: `{roots:{listChanged:true}, elicitation:{
 - Lost sessions must be HTTP 404 (body `-32001` is fine, but the status is what counts). Matches ADR 0002.
 - Modern requests: `400` + JSON-RPC `-32600` is enough for Claude Code's fallback. mcp-remote never sends one.
 - Every client offers `2025-11-25` and accepts an older answer, so answering with the Backend's `2025-06-18` (ADR 0002) works for all three client sessions; the "older version" risk in ADR 0002 does not materialise.
-- Desktop pins its tool list per connection. A stale cached list served at connect time stays in Desktop until it restarts, even if the proxy later fans out `list_changed`. Claude Code (interactive) re-lists.
+- Desktop's chat path (via the `remote-devices` bridge) keeps the tool list it took at connect time. A stale cached list served then stays with the model until Desktop restarts, even if the proxy later fans out `list_changed` and the shim re-lists. Claude Code (interactive) re-lists.
 - Each Desktop-configured Server gets two Sessions, so a Server with Desktop plus one Claude Code session has three. Session counts in `/status` will show this.
 - Neither client offers sampling, so a Backend's `sampling/createMessage` can only ever be refused.

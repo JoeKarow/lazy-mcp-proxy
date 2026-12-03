@@ -9,7 +9,7 @@ The running process for a Server. There is at most one per Server, shared by eve
 _Avoid_: child, instance
 
 **Resident**
-A Server whose Backend is started when the proxy starts, never reaped, and brought back after a crash without waiting for a request.
+A Server whose Backend is started when the proxy starts, never reaped, and brought back after a crash without waiting for a request. The config spells it `lazy: false`; every other Server is lazy.
 _Avoid_: always-on, eager, pinned
 
 **Start**

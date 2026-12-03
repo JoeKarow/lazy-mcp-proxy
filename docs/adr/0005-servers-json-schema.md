@@ -1,6 +1,6 @@
 # servers.json: namespaced options, strict validation, mcp-proxy's environment
 
-The proxy's own options live under a `lazyMcpProxy` key: one object inside each `mcpServers` entry (`lazy`, `idle`, `startTimeout`, `cacheMaxAge`) and an optional top-level object for defaults (every option except `lazy`). mcp-proxy ignores unknown keys, so the same file still works if we roll back. A Server is Resident only with `lazy: false`. An idle time of 0 is invalid, not a second way to say Resident, and an idle time on a Resident Server is ignored with a warning. Durations are Go duration strings greater than zero. The built-in defaults are `10m` idle, `30s` start timeout and `168h` cache max age.
+The proxy's own options live under a `lazyMcpProxy` key: one object inside each `mcpServers` entry (`lazy`, `idle`, `startTimeout`, `cacheMaxAge`) and an optional top-level object for defaults (every option except `lazy`). mcp-proxy ignores unknown keys, so the same file still works if we roll back. A Server is Resident only with `lazy: false`. An idle time of 0 is invalid, not a second way to say Resident, and an idle time on a Resident Server is ignored with a warning. Durations are Go duration strings greater than zero. The built-in defaults are `10m` idle, `30s` start timeout and `24h` cache max age.
 
 Unlike mcp-proxy, which skips a bad entry, any invalid entry makes the proxy fail at startup. A config typo should be loud, not leave a Server quietly missing. Invalid entries are:
 

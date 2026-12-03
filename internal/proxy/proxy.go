@@ -1,0 +1,227 @@
+// Package proxy is the HTTP surface of lazy-mcp-proxy: routes, the Host and
+// Origin checks, healthz and /status. Sessions, the router and the Backend
+// hookup arrive in later slices; until then a configured Server's MCP endpoint
+// answers 501.
+package proxy
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/JoeKarow/lazy-mcp-proxy/internal/config"
+)
+
+// Options configures New. The timing fields exist so tests can run with
+// test-sized values; a zero value takes the production default.
+type Options struct {
+	Config  *config.Config
+	Logger  *slog.Logger // nil discards
+	Version string       // build version, reported in /status
+
+	// SessionExpiry is how long a Session may go without a request or open
+	// stream before it expires. Default 1h. (Used from the tracer bullet on.)
+	SessionExpiry time.Duration
+	// CancelGrace is how long a cancelled request stays In flight. Default 30s.
+	CancelGrace time.Duration
+	// BackoffBase and BackoffMax bound the failed-Start gate: base, 2x base,
+	// 4x base ... capped at max. Defaults 1s and 60s.
+	BackoffBase time.Duration
+	BackoffMax  time.Duration
+
+	// Now is the clock. Default time.Now.
+	Now func() time.Time
+}
+
+// Timing is the resolved timing configuration of a Proxy.
+type Timing struct {
+	SessionExpiry time.Duration
+	CancelGrace   time.Duration
+	BackoffBase   time.Duration
+	BackoffMax    time.Duration
+}
+
+// Proxy is the HTTP handler for every configured Server.
+type Proxy struct {
+	cfg     *config.Config
+	log     *slog.Logger
+	version string
+	timing  Timing
+	now     func() time.Time
+
+	mu           sync.Mutex
+	lastActivity time.Time
+	activeSSE    atomic.Int64 // open GET streams; maintained once streams exist
+}
+
+// New builds a Proxy from opts.
+func New(opts Options) (*Proxy, error) {
+	if opts.Config == nil {
+		return nil, errors.New("proxy: Options.Config is required")
+	}
+	p := &Proxy{
+		cfg:     opts.Config,
+		log:     opts.Logger,
+		version: opts.Version,
+		now:     opts.Now,
+		timing: Timing{
+			SessionExpiry: orDefault(opts.SessionExpiry, time.Hour),
+			CancelGrace:   orDefault(opts.CancelGrace, 30*time.Second),
+			BackoffBase:   orDefault(opts.BackoffBase, time.Second),
+			BackoffMax:    orDefault(opts.BackoffMax, time.Minute),
+		},
+	}
+	if p.log == nil {
+		p.log = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	if p.now == nil {
+		p.now = time.Now
+	}
+	p.lastActivity = p.now()
+	for _, s := range p.cfg.Enabled() {
+		p.log.Info("server configured", "server", s)
+	}
+	return p, nil
+}
+
+func orDefault(d, def time.Duration) time.Duration {
+	if d == 0 {
+		return def
+	}
+	return d
+}
+
+// Timing returns the resolved timing configuration.
+func (p *Proxy) Timing() Timing { return p.timing }
+
+// ServeHTTP implements http.Handler.
+func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+	defer func() {
+		p.log.Debug("request", "method", r.Method, "path", r.URL.Path, "status", rec.status)
+	}()
+	w = rec
+
+	if !isLocalHost(r.Host) {
+		http.Error(w, "misdirected request", http.StatusMisdirectedRequest)
+		return
+	}
+	if origin := r.Header.Get("Origin"); origin != "" && !isLocalOrigin(origin) {
+		http.Error(w, "forbidden origin", http.StatusForbidden)
+		return
+	}
+
+	if r.URL.Path == "/status" {
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			p.serveStatus(w, r)
+			return
+		}
+		http.NotFound(w, r)
+		return
+	}
+
+	name, rest, ok := splitServerPath(r.URL.Path)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	if _, ok := p.cfg.Lookup(name); !ok {
+		http.NotFound(w, r)
+		return
+	}
+	switch rest {
+	case "healthz":
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+	case "mcp", "mcp/":
+		p.touch()
+		http.Error(w, "not implemented", http.StatusNotImplemented)
+		return
+	}
+	http.NotFound(w, r)
+}
+
+// splitServerPath splits /servers/<name>/<rest> into name and rest.
+func splitServerPath(path string) (name, rest string, ok bool) {
+	tail, ok := strings.CutPrefix(path, "/servers/")
+	if !ok {
+		return "", "", false
+	}
+	name, rest, ok = strings.Cut(tail, "/")
+	if !ok || name == "" {
+		return "", "", false
+	}
+	return name, rest, true
+}
+
+func (p *Proxy) touch() {
+	p.mu.Lock()
+	p.lastActivity = p.now()
+	p.mu.Unlock()
+}
+
+func (p *Proxy) serveStatus(w http.ResponseWriter, r *http.Request) {
+	p.mu.Lock()
+	last := p.lastActivity
+	p.mu.Unlock()
+
+	instances := map[string]string{}
+	for _, s := range p.cfg.Enabled() {
+		instances[s.Name] = "configured"
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if r.Method == http.MethodHead {
+		return
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"api_last_activity":      last.UTC().Format(time.RFC3339Nano),
+		"active_sse_connections": p.activeSSE.Load(),
+		"server_instances":       instances,
+		"version":                p.version,
+	})
+}
+
+// isLocalHost reports whether a Host header names this machine.
+func isLocalHost(hostport string) bool {
+	host := hostport
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		host = h
+	}
+	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	switch strings.ToLower(host) {
+	case "localhost", "127.0.0.1", "::1":
+		return true
+	}
+	return false
+}
+
+func isLocalOrigin(origin string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	return isLocalHost(u.Host)
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	r.status = code
+	r.ResponseWriter.WriteHeader(code)
+}
+
+// Unwrap lets http.ResponseController reach the real writer (flushing).
+func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }

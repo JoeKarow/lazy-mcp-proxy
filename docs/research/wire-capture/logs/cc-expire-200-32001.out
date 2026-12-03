@@ -1,0 +1,3 @@
+Output for `one`: `one`
+
+Output for `two`: none. The stub echo tool returned "Session not found" on both attempts, so I have no output to report for it. The stub server's session has probably expired or disconnected. Reconnecting the `stub` MCP server (or restarting the session) should fix it, and then I can rerun the `two` call.

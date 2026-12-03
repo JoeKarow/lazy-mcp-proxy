@@ -1,0 +1,4 @@
+The first call returned `one`. The second call, with `two`, failed twice with `Session not found` from the stub server, so I don't have its output.
+
+- `one`
+- `two`: error, `Session not found` (-32001)

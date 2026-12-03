@@ -10,7 +10,7 @@ Clients get the legacy streamable-HTTP protocol only: stateful in-memory Session
 
 ## Consequences
 
-- Modern requests are rejected with a 400 whose body Claude Code reads as "not modern". The exact body depends on [the wire capture](https://github.com/JoeKarow/lazy-mcp-proxy/issues/11).
-- A proxy restart drops every Session. Unknown ids get HTTP 404 with JSON-RPC `-32001`, and clients re-initialise.
-- A client that cannot speak the Backend's version disconnects. Revisit this if Claude Desktop turns out to offer an older version.
+- Modern requests (Claude Code's `server/discover` probe, or any session-less non-`initialize` POST) are rejected with HTTP 400 and JSON-RPC `-32600`, which makes Claude Code fall back ([wire capture](https://github.com/JoeKarow/lazy-mcp-proxy/issues/11)).
+- A proxy restart drops every Session. Unknown ids get HTTP 404 with JSON-RPC `-32001`, and clients re-initialise. The 404 status is the trigger, not the code.
+- A client that cannot speak the Backend's version disconnects. Every client seen offers 2025-11-25 and accepts 2025-06-18 ([wire capture](https://github.com/JoeKarow/lazy-mcp-proxy/issues/11)).
 - Adding 2026-07-28 later is additive: a second front end on the same router.

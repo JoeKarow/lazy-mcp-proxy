@@ -21,7 +21,8 @@ package proxy_test
 //
 // With --pidlog the fake also records what it received, one line each:
 // "setlevel <pid> <level>", "subscribe <pid> <uri>", "unsubscribe <pid> <uri>"
-// "cancelled <pid>" for a cancelled sleep and "roots_changed <pid>".
+// "cancelled <pid>" for a cancelled sleep, "roots_changed <pid>", and
+// "running <pid>" when a sleep or sleep_deaf call starts (it is In flight).
 //
 // Tools:
 //
@@ -212,6 +213,7 @@ func runFake(args []string) {
 		})
 	mcp.AddTool(srv, &mcp.Tool{Name: "sleep", Description: "sleep ms"},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in sleepArgs) (*mcp.CallToolResult, none, error) {
+			record("running") // the request reached this Backend: it is In flight
 			select {
 			case <-time.After(time.Duration(in.MS) * time.Millisecond):
 			case <-ctx.Done():
@@ -221,6 +223,7 @@ func runFake(args []string) {
 		})
 	mcp.AddTool(srv, &mcp.Tool{Name: "sleep_deaf", Description: "sleep ms, ignoring a cancel"},
 		func(_ context.Context, _ *mcp.CallToolRequest, in sleepArgs) (*mcp.CallToolResult, none, error) {
+			record("running")
 			time.Sleep(time.Duration(in.MS) * time.Millisecond)
 			return text("slept"), none{}, nil
 		})

@@ -19,6 +19,7 @@ func sid(id string) map[string]string { return map[string]string{"Mcp-Session-Id
 // Done-when: with no Backend running, a go-sdk client's tools/call starts the
 // fake (the pid log shows one Start) and returns the result.
 func TestLazyStartOnToolsCall(t *testing.T) {
+	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"echo": {}})
 	cs := h.Connect("echo")
 	if got := callText(t, cs, "echo", map[string]any{"text": "hi"}); got != "hi" {
@@ -32,6 +33,7 @@ func TestLazyStartOnToolsCall(t *testing.T) {
 // A second Session on the same Server shares the one Backend, and the two
 // Sessions can use the same request id without crossing (id remap).
 func TestSessionsShareOneBackendAndIdsDoNotCollide(t *testing.T) {
+	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"echo": {}})
 	a, b := h.rawInitialize("echo"), h.rawInitialize("echo")
 	ra := h.raw(http.MethodPost, "echo", sid(a), callCountBody)
@@ -52,6 +54,7 @@ func TestSessionsShareOneBackendAndIdsDoNotCollide(t *testing.T) {
 // initialize is answered with the Backend's negotiated version, whatever the
 // client offered (the raw body offers 2025-11-25).
 func TestInitializeAnswersWithBackendProtocolVersion(t *testing.T) {
+	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"echo": {}})
 	r := h.raw(http.MethodPost, "echo", nil, initializeBody)
 	res, _ := r.Message["result"].(map[string]any)
@@ -67,6 +70,7 @@ func TestInitializeAnswersWithBackendProtocolVersion(t *testing.T) {
 }
 
 func TestUnknownSessionIs404WithCode32001AndClientCanReinitialise(t *testing.T) {
+	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"echo": {}})
 	for _, method := range []string{http.MethodPost, http.MethodGet, http.MethodDelete} {
 		hdr := sid("no-such-session")
@@ -88,6 +92,7 @@ func TestUnknownSessionIs404WithCode32001AndClientCanReinitialise(t *testing.T) 
 }
 
 func TestModernRequestsAreRejectedWith400AndCode32600(t *testing.T) {
+	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"echo": {}})
 	probe := `{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{}}`
 	cases := map[string]struct {
@@ -110,6 +115,7 @@ func TestModernRequestsAreRejectedWith400AndCode32600(t *testing.T) {
 }
 
 func TestRequestChecks(t *testing.T) {
+	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"echo": {}})
 	if r := h.raw(http.MethodPost, "echo", map[string]string{"Content-Type": "text/plain"}, initializeBody); r.Status != http.StatusUnsupportedMediaType {
 		t.Errorf("bad Content-Type = %d, want 415", r.Status)
@@ -130,6 +136,7 @@ func TestRequestChecks(t *testing.T) {
 }
 
 func TestDeleteEndsTheSession(t *testing.T) {
+	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"echo": {}})
 	id := h.rawInitialize("echo")
 	if r := h.raw(http.MethodDelete, "echo", sid(id), ""); r.Status != http.StatusNoContent {
@@ -141,9 +148,10 @@ func TestDeleteEndsTheSession(t *testing.T) {
 }
 
 func TestSessionExpiryEndsTheSession(t *testing.T) {
+	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"echo": {}}, func(o *proxy.Options) { o.SessionExpiry = 150 * time.Millisecond })
 	id := h.rawInitialize("echo")
-	time.Sleep(600 * time.Millisecond) // any probe would reset the expiry, so just wait
+	h.waitLog("session expired") // not a probe: any request would reset the expiry
 	if r := h.raw(http.MethodPost, "echo", sid(id), callCountBody); r.Status != http.StatusNotFound || r.RPCError() != -32001 {
 		t.Errorf("after expiry: %d code %d, want 404 and -32001", r.Status, r.RPCError())
 	}
@@ -151,15 +159,17 @@ func TestSessionExpiryEndsTheSession(t *testing.T) {
 
 // A Session with an open GET stream does not expire.
 func TestOpenStreamKeepsTheSessionAlive(t *testing.T) {
+	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"echo": {}}, func(o *proxy.Options) { o.SessionExpiry = 150 * time.Millisecond })
-	cs := h.Connect("echo") // the go-sdk client holds a GET stream
-	time.Sleep(600 * time.Millisecond)
+	cs := h.Connect("echo")            // the go-sdk client holds a GET stream
+	time.Sleep(450 * time.Millisecond) // three expiries with the stream open
 	if got := callText(t, cs, "echo", map[string]any{"text": "alive"}); got != "alive" {
 		t.Fatalf("echo = %q", got)
 	}
 }
 
 func TestBackendStderrIsLoggedWithServerName(t *testing.T) {
+	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"echo": {}})
 	h.Connect("echo")
 	logs := h.Logs.String()
@@ -169,6 +179,7 @@ func TestBackendStderrIsLoggedWithServerName(t *testing.T) {
 }
 
 func TestFailStartReturns32010(t *testing.T) {
+	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"bad": {Args: []string{"--fail-start"}}})
 	r := h.raw(http.MethodPost, "bad", nil, initializeBody)
 	if r.RPCError() != backend.CodeStartFailed {
@@ -186,6 +197,7 @@ func TestFailStartReturns32010(t *testing.T) {
 }
 
 func TestStartDelayBeyondTimeoutReturns32011(t *testing.T) {
+	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"slow": {Args: []string{"--start-delay", "5s"}, StartTimeout: "300ms"}})
 	began := time.Now()
 	r := h.raw(http.MethodPost, "slow", nil, initializeBody)
@@ -206,6 +218,7 @@ func TestStartDelayBeyondTimeoutReturns32011(t *testing.T) {
 // Closing the proxy stops every Backend's whole process group, a spawned
 // grandchild and a SIGTERM-ignoring Backend included.
 func TestCloseStopsTheProcessGroup(t *testing.T) {
+	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"echo": {Args: []string{"--spawn-child", "--ignore-sigterm"}}}, withStopWait(300*time.Millisecond))
 	cs := h.Connect("echo")
 	callText(t, cs, "echo", map[string]any{"text": "up"})
@@ -220,6 +233,7 @@ func TestCloseStopsTheProcessGroup(t *testing.T) {
 // A Backend crash errors the request that was waiting (-32603); the next call
 // starts a fresh Backend on demand.
 func TestCrashErrorsInFlightAndNextCallRestarts(t *testing.T) {
+	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"echo": {}})
 	id := h.rawInitialize("echo")
 	crash := `{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"crash","arguments":{}}}`

@@ -200,6 +200,26 @@ func waitGone(t *testing.T, pgid int, within time.Duration) {
 	t.Fatalf("process group %d still exists after %v", pgid, within)
 }
 
+// eventually polls cond every 10ms until it holds, failing the test after 10s.
+// Use it to wait FOR something; a pause that proves something does not happen
+// stays a plain time.Sleep window.
+func eventually(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// waitLog waits until the proxy's log holds substr.
+func (h *harness) waitLog(substr string) {
+	h.t.Helper()
+	eventually(h.t, "log line "+substr, func() bool { return strings.Contains(h.Logs.String(), substr) })
+}
+
 // Connect opens a go-sdk client Session on a Server.
 func (h *harness) Connect(name string) *mcp.ClientSession {
 	h.t.Helper()

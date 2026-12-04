@@ -34,6 +34,7 @@ func waitStarts(t *testing.T, h *harness, name string, n int) []pidEntry {
 }
 
 func TestIdleReapKillsTheWholeProcessGroup(t *testing.T) {
+	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"s": {Args: []string{"--spawn-child"}, Idle: reapIdle}})
 	cs := h.Connect("s")
 	callText(t, cs, "echo", map[string]any{"text": "hi"})
@@ -64,19 +65,14 @@ func childPid(t *testing.T, pidlog string) int {
 }
 
 func TestReapSIGKILLsAProcessThatIgnoresSIGTERM(t *testing.T) {
-	const stopWait = 700 * time.Millisecond
+	t.Parallel()
+	const stopWait = 500 * time.Millisecond
 	h := startProxy(t, map[string]fakeSpec{"s": {Args: []string{"--ignore-sigterm"}, Idle: reapIdle}}, withStopWait(stopWait))
 	cs := h.Connect("s")
 	callText(t, cs, "echo", map[string]any{"text": "hi"})
 	start := waitStarts(t, h, "s", 1)[0]
 	// Alive well into the stop wait: it ignores SIGTERM and stdin EOF.
-	deadline := time.Now().Add(10 * time.Second)
-	for !strings.Contains(h.Logs.String(), "backend reaped") {
-		if time.Now().After(deadline) {
-			t.Fatal("no Reap")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	h.waitLog("backend reaped")
 	reaped := time.Now()
 	time.Sleep(stopWait / 3)
 	if syscall.Kill(-start.Pgid, 0) != nil {
@@ -90,6 +86,7 @@ func TestReapSIGKILLsAProcessThatIgnoresSIGTERM(t *testing.T) {
 }
 
 func TestCallAfterAReapStartsANewBackend(t *testing.T) {
+	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"s": {Idle: reapIdle}})
 	cs := h.Connect("s")
 	if got := callText(t, cs, "count", nil); got != "1" {
@@ -109,13 +106,14 @@ func TestCallAfterAReapStartsANewBackend(t *testing.T) {
 }
 
 func TestLongCallKeepsTheBackendPastTheIdleTime(t *testing.T) {
+	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"s": {Idle: reapIdle}})
 	cs := h.Connect("s")
 	done := make(chan string, 1)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "sleep", Arguments: map[string]any{"ms": 1200}})
+		res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "sleep", Arguments: map[string]any{"ms": 1000}})
 		if err != nil {
 			done <- err.Error()
 			return
@@ -123,7 +121,8 @@ func TestLongCallKeepsTheBackendPastTheIdleTime(t *testing.T) {
 		done <- res.Content[0].(*mcp.TextContent).Text
 	}()
 	first := waitStarts(t, h, "s", 1)[0]
-	time.Sleep(900 * time.Millisecond) // 3x the idle time, call still running
+	h.waitRecords("s", "running", 1)
+	time.Sleep(650 * time.Millisecond) // over 2x the idle time, call still running
 	if syscall.Kill(-first.Pgid, 0) != nil {
 		t.Fatal("Backend was reaped under an In flight call")
 	}
@@ -137,19 +136,14 @@ func TestLongCallKeepsTheBackendPastTheIdleTime(t *testing.T) {
 }
 
 func TestRequestRacingAReapGetsOneFreshStartAndNeverTwoBackends(t *testing.T) {
+	t.Parallel()
 	// The old process ignores SIGTERM, so the stopping window is the whole
 	// stop wait; the request arrives inside it.
-	h := startProxy(t, map[string]fakeSpec{"s": {Args: []string{"--ignore-sigterm"}, Idle: reapIdle}}, withStopWait(800*time.Millisecond))
+	h := startProxy(t, map[string]fakeSpec{"s": {Args: []string{"--ignore-sigterm"}, Idle: reapIdle}}, withStopWait(600*time.Millisecond))
 	cs := h.Connect("s")
 	callText(t, cs, "echo", map[string]any{"text": "hi"})
 	first := waitStarts(t, h, "s", 1)[0]
-	deadline := time.Now().Add(10 * time.Second)
-	for !strings.Contains(h.Logs.String(), "backend reaped") {
-		if time.Now().After(deadline) {
-			t.Fatal("no Reap")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	h.waitLog("backend reaped")
 	if syscall.Kill(-first.Pgid, 0) != nil {
 		t.Fatal("old group already gone: the request would not race the Reap")
 	}
@@ -163,6 +157,7 @@ func TestRequestRacingAReapGetsOneFreshStartAndNeverTwoBackends(t *testing.T) {
 }
 
 func TestProxyCloseStopsEveryBackendGroup(t *testing.T) {
+	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{
 		"a": {Args: []string{"--spawn-child"}},
 		"b": {Args: []string{"--ignore-sigterm"}},

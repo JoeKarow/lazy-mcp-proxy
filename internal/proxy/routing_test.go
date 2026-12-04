@@ -108,6 +108,7 @@ func waitOutcome(t *testing.T, ch <-chan callOutcome) callOutcome {
 }
 
 func TestRootsListReachesTheOnlyInFlightSession(t *testing.T) {
+	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"s": {}})
 	cs := h.ConnectWith("s", withRoots(testClient(nil), "file:///proj"), false)
 	h.waitStreams(1)
@@ -117,6 +118,7 @@ func TestRootsListReachesTheOnlyInFlightSession(t *testing.T) {
 }
 
 func TestElicitationReachesTheOnlyInFlightSession(t *testing.T) {
+	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"s": {}})
 	c := testClient(&mcp.ClientOptions{ElicitationHandler: func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
 		return &mcp.ElicitResult{Action: "accept"}, nil
@@ -129,6 +131,7 @@ func TestElicitationReachesTheOnlyInFlightSession(t *testing.T) {
 }
 
 func TestServerRequestWithTwoSessionsInFlightIsMethodNotFound(t *testing.T) {
+	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"s": {}})
 	gate := newElicitGate()
 	a := h.ConnectWith("s", gate.client(), false)
@@ -148,6 +151,7 @@ func TestServerRequestWithTwoSessionsInFlightIsMethodNotFound(t *testing.T) {
 }
 
 func TestServerRequestToASessionWithoutAStreamFailsFast(t *testing.T) {
+	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"s": {}})
 	cs := h.ConnectWith("s", withRoots(testClient(nil), "file:///proj"), true)
 	start := time.Now()
@@ -161,6 +165,7 @@ func TestServerRequestToASessionWithoutAStreamFailsFast(t *testing.T) {
 }
 
 func TestServerRequestToASessionWithoutTheCapabilityIsMethodNotFound(t *testing.T) {
+	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"s": {}})
 	cs := h.Connect("s") // a client with no elicitation handler advertises no elicitation
 	h.waitStreams(1)
@@ -170,6 +175,7 @@ func TestServerRequestToASessionWithoutTheCapabilityIsMethodNotFound(t *testing.
 }
 
 func TestUnansweredServerRequestTimesOut(t *testing.T) {
+	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"s": {}}, withServerRequestTimeout(300*time.Millisecond))
 	gate := newElicitGate()
 	cs := h.ConnectWith("s", gate.client(), false)
@@ -182,6 +188,7 @@ func TestUnansweredServerRequestTimesOut(t *testing.T) {
 }
 
 func TestBackendCancelOfItsRequestReachesTheSession(t *testing.T) {
+	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"s": {}})
 	gate := newElicitGate()
 	cs := h.ConnectWith("s", gate.client(), false)
@@ -195,6 +202,7 @@ func TestBackendCancelOfItsRequestReachesTheSession(t *testing.T) {
 }
 
 func TestEndingASessionReleasesItsPendingServerRequest(t *testing.T) {
+	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"s": {Idle: reapIdle}})
 	gate := newElicitGate()
 	cs := h.ConnectWith("s", gate.client(), false)
@@ -209,6 +217,7 @@ func TestEndingASessionReleasesItsPendingServerRequest(t *testing.T) {
 }
 
 func TestProgressGoesToTheSessionThatOwnsTheToken(t *testing.T) {
+	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"s": {}})
 	var mu sync.Mutex
 	got := map[string][]string{}
@@ -264,12 +273,13 @@ func TestProgressGoesToTheSessionThatOwnsTheToken(t *testing.T) {
 }
 
 func TestClientCancelIsForwardedAndAnEarlyReplyReleasesTheBackend(t *testing.T) {
+	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"s": {Idle: reapIdle}}, withCancelGrace(time.Minute))
 	cs := h.Connect("s")
 	ctx, cancel := context.WithCancel(context.Background())
 	call := callAsync(ctx, cs, toolCall("sleep", map[string]any{"ms": 60000}))
 	start := waitStarts(t, h, "s", 1)[0]
-	time.Sleep(300 * time.Millisecond) // the call is In flight
+	h.waitRecords("s", "running", 1) // the call is In flight
 	cancel()
 	<-call
 	h.waitRecords("s", "cancelled", 1) // the fake's sleep saw the cancel
@@ -278,17 +288,18 @@ func TestClientCancelIsForwardedAndAnEarlyReplyReleasesTheBackend(t *testing.T) 
 }
 
 func TestCancelledRequestKeepsTheBackendForTheGraceThenReleasesIt(t *testing.T) {
-	const grace = 1500 * time.Millisecond
+	t.Parallel()
+	const grace = 1000 * time.Millisecond
 	h := startProxy(t, map[string]fakeSpec{"s": {Idle: reapIdle}}, withCancelGrace(grace))
 	cs := h.Connect("s")
 	ctx, cancel := context.WithCancel(context.Background())
 	call := callAsync(ctx, cs, toolCall("sleep_deaf", map[string]any{"ms": 60000}))
 	start := waitStarts(t, h, "s", 1)[0]
-	time.Sleep(300 * time.Millisecond) // the call is In flight
+	h.waitRecords("s", "running", 1) // the call is In flight
 	cancelled := time.Now()
 	cancel()
 	<-call
-	time.Sleep(900 * time.Millisecond) // well past the idle time, inside the grace
+	time.Sleep(650 * time.Millisecond) // over 2x the idle time, inside the grace
 	if !alive(start.Pid) {
 		t.Fatal("the Backend was Reaped while a cancelled request was inside its grace")
 	}
@@ -317,16 +328,17 @@ func abandonOnCleanup(t *testing.T) context.Context {
 }
 
 func TestEndingASessionCancelsItsRequestsLikeAClientCancel(t *testing.T) {
-	const grace = 1500 * time.Millisecond
+	t.Parallel()
+	const grace = 1000 * time.Millisecond
 	h := startProxy(t, map[string]fakeSpec{"s": {Idle: reapIdle}}, withCancelGrace(grace))
 	cs := h.Connect("s")
 	ctx := abandonOnCleanup(t)
 	_ = callAsync(ctx, cs, toolCall("sleep_deaf", map[string]any{"ms": 60000}))
 	start := waitStarts(t, h, "s", 1)[0]
-	time.Sleep(300 * time.Millisecond)
+	h.waitRecords("s", "running", 1)
 	ended := time.Now()
 	endSession(t, h, "s", cs)
-	time.Sleep(900 * time.Millisecond)
+	time.Sleep(650 * time.Millisecond)
 	if !alive(start.Pid) {
 		t.Fatal("the Backend was Reaped while the ended Session's request was inside its grace")
 	}
@@ -337,18 +349,20 @@ func TestEndingASessionCancelsItsRequestsLikeAClientCancel(t *testing.T) {
 }
 
 func TestEndingASessionForwardsTheCancelToTheBackend(t *testing.T) {
+	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"s": {Idle: reapIdle}}, withCancelGrace(time.Minute))
 	cs := h.Connect("s")
 	ctx := abandonOnCleanup(t)
 	_ = callAsync(ctx, cs, toolCall("sleep", map[string]any{"ms": 60000}))
 	start := waitStarts(t, h, "s", 1)[0]
-	time.Sleep(300 * time.Millisecond)
+	h.waitRecords("s", "running", 1)
 	endSession(t, h, "s", cs)
 	h.waitRecords("s", "cancelled", 1)
 	waitGone(t, start.Pgid, 10*time.Second)
 }
 
 func TestLoggingLevelAndSubscriptionsSurviveAReapAndRestart(t *testing.T) {
+	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"s": {Args: []string{"--subscribe"}, Idle: reapIdle}})
 	cs := h.Connect("s")
 	ctx := context.Background()
@@ -381,6 +395,7 @@ func TestLoggingLevelAndSubscriptionsSurviveAReapAndRestart(t *testing.T) {
 }
 
 func TestClientNotificationsWhileStoppedNeverStartTheBackend(t *testing.T) {
+	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"s": {Idle: reapIdle}})
 	fillAndReap(t, h, "s")
 	sid := h.rawInitialize("s") // answered from the Cache entry
@@ -399,6 +414,7 @@ func TestClientNotificationsWhileStoppedNeverStartTheBackend(t *testing.T) {
 }
 
 func TestRootsListChangedIsForwardedOnlyFromARoutableSession(t *testing.T) {
+	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"s": {}})
 	a := withRoots(testClient(nil), "file:///a")
 	b := withRoots(testClient(nil), "file:///b")
@@ -409,10 +425,10 @@ func TestRootsListChangedIsForwardedOnlyFromARoutableSession(t *testing.T) {
 	defer cancel()
 	_ = callAsync(ctx, csA, toolCall("sleep", map[string]any{"ms": 60000})) // A is In flight, B is not
 	waitStarts(t, h, "s", 1)
-	time.Sleep(300 * time.Millisecond)
+	h.waitRecords("s", "running", 1)
 
-	withRoots(b, "file:///b2") // B is not routable
-	time.Sleep(300 * time.Millisecond)
+	withRoots(b, "file:///b2")         // B is not routable
+	time.Sleep(200 * time.Millisecond) // nothing may reach the Backend inside this window
 	if n := len(h.Records("s", "roots_changed")); n != 0 {
 		t.Fatalf("roots/list_changed from a Session with nothing In flight reached the Backend (%d)", n)
 	}
@@ -421,6 +437,7 @@ func TestRootsListChangedIsForwardedOnlyFromARoutableSession(t *testing.T) {
 }
 
 func TestLoggingMessagesGoToEverySession(t *testing.T) {
+	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"s": {}})
 	var mu sync.Mutex
 	got := map[string][]string{}
@@ -458,6 +475,7 @@ func TestLoggingMessagesGoToEverySession(t *testing.T) {
 }
 
 func TestResourceUpdatedGoesToSubscribersAndEndingASessionUnsubscribes(t *testing.T) {
+	t.Parallel()
 	const uri = "file:///watched"
 	h := startProxy(t, map[string]fakeSpec{"s": {Args: []string{"--subscribe"}, Idle: "1m"}})
 	var mu sync.Mutex
@@ -501,7 +519,7 @@ func TestResourceUpdatedGoesToSubscribersAndEndingASessionUnsubscribes(t *testin
 	}
 
 	_ = a.Close() // B still holds the URI
-	time.Sleep(300 * time.Millisecond)
+	time.Sleep(200 * time.Millisecond)
 	if n := len(h.Records("s", "unsubscribe")); n != 0 {
 		t.Fatalf("unsubscribed while another Session still held the URI (%d)", n)
 	}

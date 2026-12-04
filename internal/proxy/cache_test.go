@@ -89,6 +89,7 @@ func wantStarts(t *testing.T, h *harness, name string, n int) {
 }
 
 func TestCachedInitializeAndListNeedNoBackendAfterAReap(t *testing.T) {
+	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"s": {Idle: reapIdle}})
 	tools := fillAndReap(t, h, "s")
 	if len(tools) == 0 {
@@ -103,6 +104,7 @@ func TestCachedInitializeAndListNeedNoBackendAfterAReap(t *testing.T) {
 }
 
 func TestCachedInitializeAndListNeedNoBackendInAFreshProxy(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	specs := map[string]fakeSpec{"s": {Idle: reapIdle}}
 	first := startProxyIn(t, dir, specs)
@@ -119,6 +121,7 @@ func TestCachedInitializeAndListNeedNoBackendInAFreshProxy(t *testing.T) {
 }
 
 func TestPingNeverStartsABackend(t *testing.T) {
+	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"s": {Idle: reapIdle}})
 	fillAndReap(t, h, "s")
 	cs := h.Connect("s")
@@ -129,6 +132,7 @@ func TestPingNeverStartsABackend(t *testing.T) {
 }
 
 func TestPromptsAreCachedWhenAdvertised(t *testing.T) {
+	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"s": {Args: []string{"--prompts"}, Idle: reapIdle}})
 	cs := h.Connect("s")
 	if _, err := cs.ListPrompts(context.Background(), nil); err != nil {
@@ -147,6 +151,7 @@ func TestPromptsAreCachedWhenAdvertised(t *testing.T) {
 }
 
 func TestUnadvertisedListIsMethodNotFoundFromTheCache(t *testing.T) {
+	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"s": {Idle: reapIdle}})
 	fillAndReap(t, h, "s")
 	sid := h.rawInitialize("s")
@@ -159,6 +164,7 @@ func TestUnadvertisedListIsMethodNotFoundFromTheCache(t *testing.T) {
 }
 
 func TestCacheAnswersAreNotActivity(t *testing.T) {
+	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"s": {Idle: "400ms"}})
 	cs := h.Connect("s")
 	listTools(t, cs)
@@ -177,6 +183,7 @@ func TestCacheAnswersAreNotActivity(t *testing.T) {
 }
 
 func TestExpiredEntryWaitsForARefresh(t *testing.T) {
+	t.Parallel()
 	c := &clock{}
 	h := startProxy(t, map[string]fakeSpec{"s": {Idle: reapIdle}}, withClock(c))
 	fillAndReap(t, h, "s")
@@ -194,6 +201,7 @@ func TestExpiredEntryWaitsForARefresh(t *testing.T) {
 }
 
 func TestExpiredEntryIsServedStaleWhenTheStartFails(t *testing.T) {
+	t.Parallel()
 	c := &clock{}
 	h := startProxy(t, map[string]fakeSpec{"s": {Args: []string{"--fail-start-after", "1"}, Idle: reapIdle}}, withClock(c))
 	tools := fillAndReap(t, h, "s")
@@ -207,6 +215,7 @@ func TestExpiredEntryIsServedStaleWhenTheStartFails(t *testing.T) {
 }
 
 func TestChangedArgOrEnvValueIsANewCacheEntry(t *testing.T) {
+	t.Parallel()
 	const secret = "s3cret-value-123"
 	for name, changed := range map[string]fakeSpec{
 		"arg": {Args: []string{"--tools", "1"}, Idle: reapIdle, Env: map[string]string{"API_KEY": secret}},
@@ -245,6 +254,7 @@ func TestChangedArgOrEnvValueIsANewCacheEntry(t *testing.T) {
 }
 
 func TestPaginatedListIsForwardedNotCached(t *testing.T) {
+	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"s": {Args: []string{"--tools", "3", "--page-size", "4"}, Idle: reapIdle}})
 	first := listTools(t, h.Connect("s"))
 	const want = fakeTools + 3 // plus --tools 3
@@ -263,6 +273,7 @@ func TestPaginatedListIsForwardedNotCached(t *testing.T) {
 }
 
 func TestCorruptEntryIsTreatedAsMissingAndRewritten(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	specs := map[string]fakeSpec{"s": {Idle: reapIdle}}
 	first := startProxyIn(t, dir, specs)
@@ -290,6 +301,7 @@ func TestCorruptEntryIsTreatedAsMissingAndRewritten(t *testing.T) {
 }
 
 func TestBootDeletesEntriesOfNoConfiguredServer(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	first := startProxyIn(t, dir, map[string]fakeSpec{"gone": {Idle: reapIdle}})
 	fillAndReap(t, first, "gone")

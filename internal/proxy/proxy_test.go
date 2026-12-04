@@ -31,6 +31,9 @@ func newProxy(t *testing.T, opts proxy.Options) *proxy.Proxy {
 		}
 		opts.Config = cfg
 	}
+	if opts.CacheDir == "" {
+		opts.CacheDir = t.TempDir() // never the real user cache, never shared between parallel tests
+	}
 	p, err := proxy.New(opts)
 	if err != nil {
 		t.Fatal(err)
@@ -54,12 +57,14 @@ func do(p *proxy.Proxy, method, target string, hdr map[string]string) *httptest.
 }
 
 func TestNewRequiresConfig(t *testing.T) {
+	t.Parallel()
 	if _, err := proxy.New(proxy.Options{}); err == nil {
 		t.Fatal("New without a Config must fail")
 	}
 }
 
 func TestHealthz(t *testing.T) {
+	t.Parallel()
 	p := newProxy(t, proxy.Options{})
 	for _, method := range []string{http.MethodGet, http.MethodHead} {
 		rec := do(p, method, "/servers/alpha/healthz", nil)
@@ -73,6 +78,7 @@ func TestHealthz(t *testing.T) {
 }
 
 func TestUnknownAndDisabledAreAPlain404(t *testing.T) {
+	t.Parallel()
 	p := newProxy(t, proxy.Options{})
 	for _, target := range []string{
 		"/servers/nope/healthz",
@@ -114,6 +120,7 @@ func TestUnknownAndDisabledAreAPlain404(t *testing.T) {
 }
 
 func TestHostCheck(t *testing.T) {
+	t.Parallel()
 	p := newProxy(t, proxy.Options{})
 	for _, host := range []string{"evil.example.com", "evil.example.com:8080", "localhost.evil.com", "10.0.0.1:80", "0.0.0.0"} {
 		for _, target := range []string{"/status", "/servers/alpha/healthz", "/servers/alpha/mcp", "/servers/nope/mcp", "/"} {
@@ -130,6 +137,7 @@ func TestHostCheck(t *testing.T) {
 }
 
 func TestOriginCheck(t *testing.T) {
+	t.Parallel()
 	p := newProxy(t, proxy.Options{})
 	for _, origin := range []string{"http://evil.example.com", "https://evil.example.com:3000", "http://localhost.evil.com", "null", "not a url"} {
 		for _, target := range []string{"/status", "/servers/alpha/healthz", "/servers/alpha/mcp"} {
@@ -151,6 +159,7 @@ func TestOriginCheck(t *testing.T) {
 }
 
 func TestStatusShape(t *testing.T) {
+	t.Parallel()
 	p := newProxy(t, proxy.Options{Version: "v1.2.3"})
 	rec := do(p, http.MethodGet, "/status", nil)
 	if rec.Code != http.StatusOK {
@@ -189,6 +198,7 @@ func TestStatusShape(t *testing.T) {
 }
 
 func TestAPILastActivityMovesOnlyOnMCPRequests(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	p := newProxy(t, proxy.Options{Now: func() time.Time { return now }})
 	activity := func() string {
@@ -221,6 +231,7 @@ func TestAPILastActivityMovesOnlyOnMCPRequests(t *testing.T) {
 
 // Config args and env never reach log output, even at debug level.
 func TestLogsNeverContainConfigValues(t *testing.T) {
+	t.Parallel()
 	var buf bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	p := newProxy(t, proxy.Options{Logger: logger})
@@ -242,6 +253,7 @@ func TestLogsNeverContainConfigValues(t *testing.T) {
 }
 
 func TestOptionsTimingDefaults(t *testing.T) {
+	t.Parallel()
 	p := newProxy(t, proxy.Options{})
 	got := p.Timing()
 	want := proxy.Timing{SessionExpiry: time.Hour, CancelGrace: 30 * time.Second, ServerRequestTimeout: 10 * time.Minute, BackoffBase: time.Second, BackoffMax: time.Minute, StopWait: 5 * time.Second}

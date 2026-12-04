@@ -15,18 +15,12 @@ import (
 )
 
 // The In flight ledger is one Server's record of the work its Backend still
-// owes or is owed (GLOSSARY: In flight): requests Sessions sent that the
-// Backend has not answered, the proxy's own requests (Refresh, relist,
-// replay), and the Backend's requests to Sessions that are not answered yet.
-// Every item holds the Backend (ADR 0006) from before it is sent until it
-// ends, in one place per kind of item, so a Backend is Reaped only when the
-// ledger is empty.
+// owes or is owed (GLOSSARY: In flight, ADR 0003 and 0006). Every item holds
+// the Backend from before it is sent until it ends.
 //
-// The ledger has its own lock, never held together with serverRoute.mu or the
-// replay state's, and never across I/O: whatever must be sent is sent through
-// the outbox after unlocking, timer callbacks included. It reaches the
-// Backend only through backendPort and the clock, so tests drive it with fakes
-// and no process (ledger_test.go).
+// Its lock is never held with another lock or across I/O: output goes through
+// the outbox after unlocking, timer callbacks included. It reaches the Backend
+// only through backendPort and the clock, so ledger_test.go needs no process.
 
 // codeServerRequestTimeout is the proxy's code for a Backend request to a
 // Session that went unanswered for the server-request timeout.

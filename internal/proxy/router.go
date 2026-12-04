@@ -12,12 +12,8 @@ import (
 )
 
 // serverRoute is the router for one Server: its Sessions, its Backend, the
-// In flight ledger (ledger.go) and the replay state (replay.go). It is the
-// translation between them and the wire: it parses JSON-RPC, calls the ledger
-// and the replay state, and wires the ledger's outbox to the Sessions and to
-// Backend.Send. Session ids and client request ids never reach the Backend;
-// every request goes out under the Backend's own integer counter. The
-// notification-level multiplexing is in multiplex.go.
+// In flight ledger (ledger.go) and the replay state (replay.go). It translates
+// between them and the wire (ADR 0006); multiplex.go reads the notifications.
 type serverRoute struct {
 	p       *Proxy
 	srv     *config.Server

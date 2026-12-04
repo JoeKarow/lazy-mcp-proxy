@@ -11,15 +11,10 @@ import (
 )
 
 // Several Sessions share one Backend, so the router multiplexes (ADR 0003,
-// Multiplexing semantics, issue #6). The In flight bookkeeping (id and
-// progress-token remapping, cancellation, the Backend's requests to Sessions)
-// is the ledger's (ledger.go) and the state a Reap loses (logging level,
-// resource subscriptions) is the replay state's (replay.go). This file reads
-// the JSON-RPC notifications and requests that concern them and calls into
-// those two, and replays the recorded state on Start.
-//
-// Everything the Backend initiates reaches a Session over its GET stream,
-// and a Session without one misses it (the transport rejects the write).
+// issue #6). This file reads the notifications and requests that concern the
+// ledger (ledger.go) and the replay state (replay.go), calls into them, and
+// replays the recorded state on Start. Everything the Backend initiates
+// reaches a Session over its GET stream; one without a stream misses it.
 
 const (
 	methodCancelled      = "notifications/cancelled"

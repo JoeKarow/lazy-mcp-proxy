@@ -12,12 +12,15 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/JoeKarow/lazy-mcp-proxy/internal/backend"
+	"github.com/JoeKarow/lazy-mcp-proxy/internal/cache"
 	"github.com/JoeKarow/lazy-mcp-proxy/internal/config"
 )
 
@@ -41,6 +44,9 @@ type Options struct {
 	// process group is SIGKILLed. Default 5s.
 	StopWait time.Duration
 
+	// CacheDir holds the Cache entries. Default os.UserCacheDir()/lazy-mcp-proxy.
+	CacheDir string
+
 	// Now is the clock. Default time.Now.
 	Now func() time.Time
 }
@@ -61,6 +67,8 @@ type Proxy struct {
 	version string
 	timing  Timing
 	now     func() time.Time
+
+	cacheStore *cache.Store // nil when the cache directory is unusable
 
 	routes map[string]*serverRoute // by Server name, enabled Servers only
 
@@ -94,12 +102,38 @@ func New(opts Options) (*Proxy, error) {
 		p.now = time.Now
 	}
 	p.lastActivity = p.now()
+	p.openCache(opts.CacheDir)
 	p.routes = map[string]*serverRoute{}
 	for _, s := range p.cfg.Enabled() {
 		p.log.Info("server configured", "server", s)
 		p.routes[s.Name] = newServerRoute(p, s)
 	}
 	return p, nil
+}
+
+// openCache opens the cache directory (default os.UserCacheDir()/lazy-mcp-proxy)
+// and deletes entries that match no configured Server. Without a usable
+// directory the proxy still runs: it just remembers nothing across restarts.
+func (p *Proxy) openCache(dir string) {
+	if dir == "" {
+		base, err := os.UserCacheDir()
+		if err != nil {
+			p.log.Warn("no user cache directory, the cache will not persist", "err", err)
+			return
+		}
+		dir = filepath.Join(base, "lazy-mcp-proxy")
+	}
+	store, err := cache.Open(dir, p.log)
+	if err != nil {
+		p.log.Warn("cache directory unusable, the cache will not persist", "err", err)
+		return
+	}
+	keep := map[string]bool{}
+	for _, s := range p.cfg.Servers {
+		keep[store.Key(s, backend.ProtocolVersion)] = true
+	}
+	store.Prune(keep)
+	p.cacheStore = store
 }
 
 // Close ends every Session and stops every Backend, in parallel.

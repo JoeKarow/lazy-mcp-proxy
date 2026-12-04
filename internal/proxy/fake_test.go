@@ -11,6 +11,9 @@ package proxy_test
 //	--ignore-sigterm   ignore SIGTERM and stdin EOF (only SIGKILL stops it)
 //	--spawn-child      start a grandchild in the same process group
 //	--tools N          register N extra tools, tool_1 .. tool_N
+//	--page-size N      page the lists N items at a time (nextCursor)
+//	--prompts          register a prompt, so prompts are advertised
+//	--fail-start-after N  exit 1 when the pid log already holds N starts
 //	--pidlog PATH      append "start <pid> <pgid>" (and "child <pid>")
 //
 // Tools:
@@ -62,6 +65,9 @@ func runFake(args []string) {
 	ignoreTerm := fs.Bool("ignore-sigterm", false, "")
 	spawnChild := fs.Bool("spawn-child", false, "")
 	nTools := fs.Int("tools", 0, "")
+	pageSize := fs.Int("page-size", 0, "")
+	prompts := fs.Bool("prompts", false, "")
+	failAfter := fs.Int("fail-start-after", -1, "")
 	pidlog := fs.String("pidlog", "", "")
 	_ = fs.Parse(args)
 
@@ -72,6 +78,13 @@ func runFake(args []string) {
 	if *failStart {
 		fmt.Fprintln(os.Stderr, "fake: failing start on request")
 		os.Exit(1)
+	}
+	if *failAfter >= 0 && *pidlog != "" {
+		prior, _ := os.ReadFile(*pidlog)
+		if strings.Count(string(prior), "start ") >= *failAfter {
+			fmt.Fprintln(os.Stderr, "fake: failing a later start on request")
+			os.Exit(1)
+		}
 	}
 	time.Sleep(*startDelay)
 
@@ -94,7 +107,13 @@ func runFake(args []string) {
 		_ = f.Close()
 	}
 
-	srv := mcp.NewServer(&mcp.Implementation{Name: "fake", Version: "0.0.1"}, nil)
+	srv := mcp.NewServer(&mcp.Implementation{Name: "fake", Version: "0.0.1"}, &mcp.ServerOptions{PageSize: *pageSize})
+	if *prompts {
+		srv.AddPrompt(&mcp.Prompt{Name: "greet", Description: "say hi"},
+			func(context.Context, *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+				return &mcp.GetPromptResult{Messages: []*mcp.PromptMessage{{Role: "user", Content: &mcp.TextContent{Text: "hi"}}}}, nil
+			})
+	}
 	mcp.AddTool(srv, &mcp.Tool{Name: "echo", Description: "echo text"},
 		func(_ context.Context, _ *mcp.CallToolRequest, in echoArgs) (*mcp.CallToolResult, none, error) {
 			return text(in.Text), none{}, nil

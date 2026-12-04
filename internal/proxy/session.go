@@ -102,17 +102,14 @@ func (rt *serverRoute) postWithoutSession(w http.ResponseWriter, r *http.Request
 			"a Session must start with initialize; this server speaks the legacy protocol only")
 		return
 	}
-	// The Backend answers initialize, so it must be running before there is
-	// a Session to speak for it. A failed Start is the client's initialize error.
-	release, err := rt.acquire(r.Context())
-	if err != nil {
-		writeRPCErrorFor(w, http.StatusOK, req.ID.Raw(), rpcError(err))
+	// initialize is answered from the Cache entry; only a cold or expired one
+	// starts a Backend, and a failed cold Start is the client's initialize error.
+	result, rerr, _ := rt.cachedAnswer(r.Context(), methodInitialize)
+	if rerr != nil {
+		writeRPCErrorFor(w, http.StatusOK, req.ID.Raw(), rerr)
 		return
 	}
-	// initialize is answered from the stored result, so nothing stays In
-	// flight on the Backend; the idle timer starts now.
-	release()
-	s, err := rt.newSession()
+	s, err := rt.newSession(result)
 	if err != nil {
 		writeRPCError(w, http.StatusInternalServerError, req.ID.Raw(), jsonrpc.CodeInternalError, err.Error())
 		return
@@ -168,8 +165,8 @@ func (rt *serverRoute) lookup(w http.ResponseWriter, r *http.Request) *session {
 }
 
 // newSession mints a Session on this Server and starts reading its messages.
-func (rt *serverRoute) newSession() (*session, error) {
-	version, err := protocolVersionOf(rt.backend.InitializeResult())
+func (rt *serverRoute) newSession(initResult json.RawMessage) (*session, error) {
+	version, err := protocolVersionOf(initResult)
 	if err != nil {
 		return nil, err
 	}
@@ -280,11 +277,40 @@ func (s *session) readLoop() {
 		case !req.IsCall():
 			// Notifications (initialized, cancelled, roots/list_changed) are
 			// not forwarded yet; they belong to later slices.
-		case req.Method == "initialize":
-			s.reply(&jsonrpc.Response{ID: req.ID, Result: s.route.backend.InitializeResult()})
+		case req.Method == methodInitialize:
+			// The entry was settled when the Session was minted; answer it
+			// as it stands, with no wait and no Backend.
+			s.reply(&jsonrpc.Response{ID: req.ID, Result: s.route.cache.snapshot().Initialize})
+		case req.Method == "ping":
+			s.reply(&jsonrpc.Response{ID: req.ID, Result: json.RawMessage(`{}`)})
+		case isCachedList(req.Method) && !hasCursor(req.Params):
+			go s.route.answerList(s, req)
 		default:
 			go s.route.forward(s, req)
 		}
+	}
+}
+
+// hasCursor reports whether list params carry a cursor; such a request always
+// goes to the Backend.
+func hasCursor(params json.RawMessage) bool {
+	var p struct {
+		Cursor string `json:"cursor"`
+	}
+	return json.Unmarshal(params, &p) == nil && p.Cursor != ""
+}
+
+// answerList answers a first-page list request from the Cache entry, or hands
+// it to the Backend when the entry cannot.
+func (rt *serverRoute) answerList(s *session, req *jsonrpc.Request) {
+	result, rerr, forward := rt.cachedAnswer(s.ctx, req.Method)
+	switch {
+	case forward:
+		rt.forward(s, req)
+	case rerr != nil:
+		s.reply(&jsonrpc.Response{ID: req.ID, Error: rerr})
+	default:
+		s.reply(&jsonrpc.Response{ID: req.ID, Result: result})
 	}
 }
 

@@ -20,6 +20,11 @@ type serverRoute struct {
 	srv     *config.Server
 	backend *backend.Backend
 	log     *slog.Logger
+	ctx     context.Context // ends when the route closes
+	cancel  context.CancelFunc
+	cache   routeCache // the Server's Cache entry (cache.go)
+
+	refreshes sync.WaitGroup // Refreshes started by a Backend Start
 
 	mu       sync.Mutex
 	sessions map[string]*session
@@ -31,6 +36,19 @@ type pendingCall struct {
 	sess     *session
 	clientID jsonrpc.ID
 	release  func() // the In flight hold, released when the call is answered
+	// internal, when set, is where the answer goes instead of a Session: the
+	// proxy's own requests (Refresh).
+	internal chan<- *jsonrpc.Response
+}
+
+// answer delivers the Backend's response (or its loss) to whoever waits.
+func (c pendingCall) answer(resp *jsonrpc.Response) {
+	if c.internal != nil {
+		c.internal <- resp // buffered: never blocks
+		return
+	}
+	c.release()
+	c.sess.reply(&jsonrpc.Response{ID: c.clientID, Result: resp.Result, Error: resp.Error})
 }
 
 func newServerRoute(p *Proxy, srv *config.Server) *serverRoute {
@@ -41,11 +59,14 @@ func newServerRoute(p *Proxy, srv *config.Server) *serverRoute {
 		sessions: map[string]*session{},
 		pending:  map[int64]pendingCall{},
 	}
+	rt.ctx, rt.cancel = context.WithCancel(context.Background())
+	rt.initCache()
 	rt.backend = backend.New(backend.Options{
 		Server:    srv,
 		Logger:    p.log,
 		Version:   p.version,
 		OnMessage: rt.fromBackend,
+		OnStart:   rt.backendStarted,
 		OnExit:    rt.backendExited,
 		StopWait:  p.timing.StopWait,
 	})
@@ -100,8 +121,7 @@ func (rt *serverRoute) fromBackend(msg jsonrpc.Message) {
 			rt.log.Debug("response for an unknown request id", "id", key)
 			return
 		}
-		call.release()
-		call.sess.reply(&jsonrpc.Response{ID: call.clientID, Result: m.Result, Error: m.Error})
+		call.answer(m)
 	case *jsonrpc.Request:
 		if !m.IsCall() {
 			return // notifications from the Backend are routed in later slices
@@ -125,9 +145,7 @@ func (rt *serverRoute) backendExited(error) {
 	rt.pending = map[int64]pendingCall{}
 	rt.mu.Unlock()
 	for _, call := range calls {
-		call.release()
-		call.sess.reply(&jsonrpc.Response{
-			ID:    call.clientID,
+		call.answer(&jsonrpc.Response{
 			Error: &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: "backend exited"},
 		})
 	}
@@ -150,6 +168,7 @@ func (rt *serverRoute) session(id string) *session {
 
 // close ends every Session and stops the Backend.
 func (rt *serverRoute) close() {
+	rt.cancel()
 	rt.mu.Lock()
 	all := make([]*session, 0, len(rt.sessions))
 	for _, s := range rt.sessions {
@@ -160,4 +179,5 @@ func (rt *serverRoute) close() {
 		s.close()
 	}
 	rt.backend.Stop()
+	rt.refreshes.Wait()
 }

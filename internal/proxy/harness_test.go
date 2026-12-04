@@ -36,6 +36,8 @@ type fakeSpec struct {
 	Args         []string
 	StartTimeout string // servers.json duration; empty takes the default
 	Idle         string
+	CacheMaxAge  string
+	Env          map[string]string // extra configured env, besides the fake marker
 }
 
 // harness is an in-process proxy behind httptest, with the fakes it launches.
@@ -67,7 +69,15 @@ func (b *syncBuffer) String() string {
 // startProxy builds a proxy for the given fake Servers and serves it.
 func startProxy(t *testing.T, specs map[string]fakeSpec, mutate ...func(*proxy.Options)) *harness {
 	t.Helper()
-	h := &harness{t: t, Logs: &syncBuffer{}, dir: t.TempDir()}
+	return startProxyIn(t, t.TempDir(), specs, mutate...)
+}
+
+// startProxyIn is startProxy with a chosen working directory, which holds the
+// pid logs and the default cache. Two proxies on one dir share both, so the
+// second sees the first's Cache entries and its Starts.
+func startProxyIn(t *testing.T, dir string, specs map[string]fakeSpec, mutate ...func(*proxy.Options)) *harness {
+	t.Helper()
+	h := &harness{t: t, Logs: &syncBuffer{}, dir: dir}
 	servers := map[string]any{}
 	for name, spec := range specs {
 		args := append([]string{"--pidlog", h.pidLogPath(name)}, spec.Args...)
@@ -78,10 +88,17 @@ func startProxy(t *testing.T, specs map[string]fakeSpec, mutate ...func(*proxy.O
 		if spec.Idle != "" {
 			opts["idle"] = spec.Idle
 		}
+		if spec.CacheMaxAge != "" {
+			opts["cacheMaxAge"] = spec.CacheMaxAge
+		}
+		env := map[string]string{fakeEnv: "1"}
+		for k, v := range spec.Env {
+			env[k] = v
+		}
 		servers[name] = map[string]any{
 			"command":      os.Args[0],
 			"args":         args,
-			"env":          map[string]string{fakeEnv: "1"},
+			"env":          env,
 			"lazyMcpProxy": opts,
 		}
 	}
@@ -94,8 +111,9 @@ func startProxy(t *testing.T, specs map[string]fakeSpec, mutate ...func(*proxy.O
 		t.Fatal(err)
 	}
 	o := proxy.Options{
-		Config: cfg,
-		Logger: slog.New(slog.NewTextHandler(h.Logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
+		Config:   cfg,
+		Logger:   slog.New(slog.NewTextHandler(h.Logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
+		CacheDir: h.CacheDir(), // never the real user cache
 	}
 	for _, m := range mutate {
 		m(&o)
@@ -112,6 +130,9 @@ func startProxy(t *testing.T, specs map[string]fakeSpec, mutate ...func(*proxy.O
 }
 
 func (h *harness) pidLogPath(name string) string { return filepath.Join(h.dir, name+".pids") }
+
+// CacheDir is the harness's default cache directory.
+func (h *harness) CacheDir() string { return filepath.Join(h.dir, "cache") }
 
 // URL is the MCP endpoint of a Server.
 func (h *harness) URL(name string) string { return h.Server.URL + "/servers/" + name + "/mcp" }

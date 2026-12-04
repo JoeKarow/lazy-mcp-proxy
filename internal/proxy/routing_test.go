@@ -545,7 +545,12 @@ func TestUnsubscribeRacingANewSubscribeLeavesTheBackendSubscribed(t *testing.T) 
 		}
 		var wg sync.WaitGroup
 		wg.Add(2)
-		go func() { defer wg.Done(); _ = a.Unsubscribe(ctx, &mcp.UnsubscribeParams{URI: uri}) }()
+		go func() {
+			defer wg.Done()
+			if err := a.Unsubscribe(ctx, &mcp.UnsubscribeParams{URI: uri}); err != nil {
+				t.Error(err)
+			}
+		}()
 		go func() {
 			defer wg.Done()
 			if err := b.Subscribe(ctx, &mcp.SubscribeParams{URI: uri}); err != nil {

@@ -124,8 +124,12 @@ func TestStorageModes(t *testing.T) {
 	if err := st.Save(key, &cache.Entry{Initialize: json.RawMessage(`{}`)}); err != nil {
 		t.Fatal(err)
 	}
-	if fi, err := os.Stat(dir); err != nil || fi.Mode().Perm() != 0o700 {
-		t.Errorf("dir mode = %v (err %v), want 0700", fi.Mode().Perm(), err)
+	fi, err := os.Stat(dir)
+	if err != nil {
+		t.Fatalf("stat dir: %v", err)
+	}
+	if got := fi.Mode().Perm(); got != 0o700 {
+		t.Errorf("dir mode = %v, want 0700", got)
 	}
 	files, _ := filepath.Glob(filepath.Join(dir, "*"))
 	if len(files) == 0 {
@@ -197,8 +201,12 @@ func TestOpenTightensAnExistingDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	open(t, dir)
-	if fi, err := os.Stat(dir); err != nil || fi.Mode().Perm() != 0o700 {
-		t.Errorf("dir mode = %v (err %v), want 0700", fi.Mode().Perm(), err)
+	fi, err := os.Stat(dir)
+	if err != nil {
+		t.Fatalf("stat dir: %v", err)
+	}
+	if got := fi.Mode().Perm(); got != 0o700 {
+		t.Errorf("dir mode = %v, want 0700", got)
 	}
 }
 

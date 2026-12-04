@@ -10,7 +10,7 @@ It is a drop-in replacement for [sparfenyuk/mcp-proxy](https://github.com/sparfe
 go install github.com/JoeKarow/lazy-mcp-proxy@latest
 ```
 
-This installs a binary named `lazy-mcp-proxy`. It needs Go 1.27 or newer; an older Go downloads the toolchain itself.
+This installs a binary named `lazy-mcp-proxy`. It needs Go 1.27 or newer. Go 1.21 and later download the toolchain themselves when toolchain downloads are enabled; with an older Go, upgrade Go first.
 
 ## Quick start
 

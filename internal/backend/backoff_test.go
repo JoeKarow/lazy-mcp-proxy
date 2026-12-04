@@ -2,6 +2,7 @@ package backend
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"sync"
@@ -280,6 +281,106 @@ func TestOnExitRunsBeforeANewStartCanBegin(t *testing.T) {
 		wg.Wait()
 		if err != nil || env.launches.Load() != 2 {
 			t.Fatalf("after OnExit: err %v, launches %d; want nil, 2", err, env.launches.Load())
+		}
+	})
+}
+
+// A lazy Backend whose process dies during OnStart (the replay) fails the
+// Start: every waiter gets -32010, the gate opens, and nothing relaunches
+// while it is open.
+func TestCrashDuringOnStartFailsTheStartAndOpensTheGate(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		env := &fakeEnv{}
+		proceed := make(chan struct{})
+		b := newTestBackend(t, env, withBackoff(time.Second, time.Minute), withOnStart(dieInOnStart(env, proceed)))
+		errs := make([]error, 4)
+		var wg sync.WaitGroup
+		for i := range errs {
+			wg.Go(func() { errs[i] = b.ensure(context.Background()) })
+		}
+		synctest.Wait() // every waiter is queued behind the Start, which is held in OnStart
+		close(proceed)
+		wg.Wait()
+		for _, err := range errs {
+			if startErr(t, err).Code != CodeStartFailed {
+				t.Errorf("waiter error = %v, want -32010", err)
+			}
+		}
+		if got := b.State(); got != StateBackoff {
+			t.Fatalf("State = %v, want backoff", got)
+		}
+		if err := startErr(t, b.ensure(context.Background())); err.Code != CodeStartFailed {
+			t.Fatalf("inside the gate: %v, want -32010", err)
+		}
+		if env.launches.Load() != 1 {
+			t.Fatalf("launches = %d, want 1 while the gate is open", env.launches.Load())
+		}
+		if got := b.Status().InFlight; got != 0 {
+			t.Fatalf("InFlight = %d, the Start's hold was not released", got)
+		}
+	})
+}
+
+// A Start whose OnStart outlives the one start timeout fails with -32011 after
+// about one timeout, not two: launch, handshake and OnStart share the deadline.
+// The process is killed, the hold OnStart was given is released by the Backend,
+// and the gate opens.
+func TestOnStartRunsUnderTheStartTimeout(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		env := &fakeEnv{launchDelay: 10 * time.Second}
+		const timeout = 30 * time.Second
+		b := newTestBackend(t, env, withBackoff(time.Second, time.Minute),
+			withOnStart(func(ctx context.Context, _ json.RawMessage, _ func()) error {
+				<-ctx.Done() // hung replay; the Backend releases the hold itself
+				return ctx.Err()
+			}))
+		began := time.Now()
+		errs := make([]error, 3)
+		var wg sync.WaitGroup
+		for i := range errs {
+			wg.Go(func() { errs[i] = b.ensure(context.Background()) })
+		}
+		wg.Wait()
+		for _, err := range errs {
+			if startErr(t, err).Code != CodeStartTimeout {
+				t.Errorf("waiter error = %v, want -32011", err)
+			}
+		}
+		if took := time.Since(began); took != timeout {
+			t.Errorf("the Start took %v, want exactly the %v timeout", took, timeout)
+		}
+		if env.live.Load() != 0 {
+			t.Errorf("live processes = %d, want the half-started one killed", env.live.Load())
+		}
+		if st := b.Status(); st.State != StateBackoff || st.InFlight != 0 {
+			t.Errorf("status = %+v, want backoff with nothing In flight", st)
+		}
+		if err := startErr(t, b.ensure(context.Background())); err.Code != CodeStartFailed || env.launches.Load() != 1 {
+			t.Errorf("inside the gate: %v with %d launches, want -32010 and 1", err, env.launches.Load())
+		}
+	})
+}
+
+// A Resident that dies during OnStart grows the gate by exactly one step per
+// crash: 1s, 2s, 4s.
+func TestResidentCrashDuringOnStartGrowsTheGateOncePerCrash(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		env := &fakeEnv{}
+		proceed := make(chan struct{})
+		close(proceed)
+		b := newTestBackend(t, env, withBackoff(time.Second, time.Minute), asResident, withOnStart(dieInOnStart(env, proceed)))
+		for i, gate := range []time.Duration{time.Second, 2 * time.Second, 4 * time.Second} {
+			startErr(t, b.ensure(context.Background()))
+			if got := time.Until(b.Status().RetryAt); got != gate {
+				t.Fatalf("crash %d: gate %v, want %v", i, got, gate)
+			}
+			time.Sleep(gate)
+		}
+		if env.launches.Load() != 3 {
+			t.Fatalf("launches = %d, want 3", env.launches.Load())
 		}
 	})
 }

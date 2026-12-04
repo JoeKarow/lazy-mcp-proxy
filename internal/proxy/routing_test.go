@@ -4,6 +4,7 @@ package proxy_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -12,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/JoeKarow/lazy-mcp-proxy/internal/backend"
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -344,6 +347,58 @@ func TestReplayReachesTheBackendBeforeTheTriggeringCall(t *testing.T) {
 		if got := strings.Join(order, " "); got != "setlevel subscribe toolcall" {
 			t.Fatalf("cycle %d: the restarted Backend received %q, want setlevel, subscribe, then the call", cycle, got)
 		}
+	}
+}
+
+// Replay is inside the Start timeout (ADR 0004): a Backend that hangs on, or
+// dies during, the replayed setLevel fails the Start, and the gate opens.
+func TestReplayThatHangsOrDiesFailsTheStart(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, fault string
+		crash       bool // end the first process with a crash instead of a Reap
+		code        int
+	}{
+		{"hang after a Reap", "hang", false, backend.CodeStartTimeout},
+		{"exit after a crash", "exit", true, backend.CodeStartFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			spec := fakeSpec{
+				Args:         []string{"--setlevel-fault", tc.fault, "--setlevel-fault-after", "1"},
+				StartTimeout: "500ms",
+			}
+			if !tc.crash {
+				spec.Idle = reapIdle
+			}
+			h := startProxy(t, map[string]fakeSpec{"s": spec}, withBackoff(time.Minute, time.Minute))
+			cs := h.Connect("s")
+			if err := cs.SetLoggingLevel(context.Background(), &mcp.SetLoggingLevelParams{Level: "warning"}); err != nil {
+				t.Fatal(err)
+			}
+			first := waitStarts(t, h, "s", 1)[0]
+			if tc.crash {
+				_, _ = cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "crash"}) // the error is the point
+			}
+			waitGone(t, first.Pgid, 10*time.Second)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			_, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "echo", Arguments: map[string]any{"text": "again"}})
+			var je *jsonrpc.Error
+			if !errors.As(err, &je) || je.Code != int64(tc.code) {
+				t.Fatalf("the call that triggered the Start got %v, want JSON-RPC %d", err, tc.code)
+			}
+			second := waitStarts(t, h, "s", 2)[1]
+			waitGone(t, second.Pgid, 10*time.Second) // the half-started group is not left running
+			st := h.waitStatus("backoff", func(b statusBody) bool { return b.Servers["s"].State == "backoff" })
+			if st.Servers["s"].LastError == nil || st.Servers["s"].RetryAt == nil {
+				t.Fatalf("status in backoff = %+v, want last_error and retry_at", st.Servers["s"])
+			}
+			if n := len(h.Starts("s")); n != 2 {
+				t.Fatalf("%d Starts, want 2: the gate keeps the next call from launching", n)
+			}
+		})
 	}
 }
 

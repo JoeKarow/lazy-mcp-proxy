@@ -1,7 +1,8 @@
 // Package backend owns the process behind one Server: launching it over the
-// go-sdk CommandTransport, Start (launch + initialize + initialized, bounded
-// by the start timeout), Reap when idle, stderr logging and the id counter the
-// router remaps onto (ADR 0001, ADR 0004, ADR 0006).
+// go-sdk CommandTransport, Start (launch + initialize + initialized + the
+// router's OnStart replay, all under one start timeout), Reap when idle,
+// stderr logging and the id counter the router remaps onto (ADR 0001,
+// ADR 0004, ADR 0006).
 //
 // Every caller that needs a running Backend goes through ensureLocked, the
 // only place that launches one: concurrent callers share one Start, and a
@@ -82,14 +83,16 @@ type Options struct {
 	// responses, notifications and server-to-client requests. It runs on the
 	// Backend's read loop, so it must not block.
 	OnMessage func(jsonrpc.Message)
-	// OnStart is called after every successful Start, with the raw
+	// OnStart is called after the handshake of every Start, with the raw
 	// initialize result and a hold on the Backend that the callee must
-	// release. It is part of the Start: the Backend is still starting, so no
-	// caller is let through until it returns, and it may Send (the router
-	// replays setLevel and subscriptions from it). It runs without the lock
-	// and must stay short: anything slow belongs in its own goroutine, like
-	// the router's Refresh.
-	OnStart func(initResult json.RawMessage, release func())
+	// release. It is part of the Start (ADR 0004): ctx carries the Start's one
+	// deadline, the Backend is still starting, so no caller is let through
+	// until it returns, and it may Send (the router replays setLevel and
+	// subscriptions from it). A non-nil error fails the Start: the Backend
+	// calls release itself, kills the process group and opens the gate. It
+	// runs without the lock and must stay short: anything slow belongs in its
+	// own goroutine, like the router's Refresh.
+	OnStart func(ctx context.Context, initResult json.RawMessage, release func()) error
 	// OnExit is called once when a running Backend's process ends without
 	// a Reap or Stop having been asked for it (a crash).
 	OnExit func(error)
@@ -376,9 +379,12 @@ func (b *Backend) gateErrLocked() error {
 }
 
 // runStart is the one Start, run off every caller's goroutine and context:
-// it is bounded by the start timeout, not by the request that asked for it.
+// launch, handshake and OnStart share one start timeout, not the request that
+// asked for it.
 func (b *Backend) runStart(run *startRun) {
-	p, result, err := b.start(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), b.opts.Server.StartTimeout)
+	defer cancel()
+	p, result, err := b.start(ctx)
 	b.mu.Lock()
 	if err == nil && b.closed {
 		p.kill()
@@ -396,40 +402,66 @@ func (b *Backend) runStart(run *startRun) {
 		b.mu.Unlock()
 		return
 	}
-	if !b.opts.Server.Resident() {
-		// A lazy Backend that Starts has earned a fresh gate. A Resident
-		// earns it only by staying up (see readLoop), or a Server that starts
-		// cleanly and dies at once would restart on the base gate forever.
-		b.fails = 0
-	}
-	b.lastReason = ""
 	b.startedAt = time.Now()
-	b.retryAt.Store(0)
-	b.lastErr.Store(nil)
 	b.run = p
 	b.pidA.Store(int64(p.pid()))
 	go b.readLoop(p)
 	// The state stays starting while OnStart runs without the lock, so it can
-	// send through the Backend (replay) while every caller still waits.
+	// send through the Backend (replay) while every caller still waits. The
+	// gate is not reset yet: a process that dies in OnStart is a failed Start.
 	var release func()
+	var onStartErr error
 	if b.opts.OnStart != nil {
 		release = b.holdLocked()
 	}
 	b.mu.Unlock()
 	if b.opts.OnStart != nil {
-		b.opts.OnStart(result, release)
+		if onStartErr = b.opts.OnStart(ctx, result, release); onStartErr != nil {
+			release()
+		}
 	}
 	b.mu.Lock()
 	b.starting = nil
 	switch {
 	case b.run != p:
-		// The process died during OnStart: readLoop owns the cleanup.
+		// The process died during OnStart. readLoop saw b.starting set, so it
+		// owns the cleanup and opens the gate; the state is already stopping
+		// and becomes stopped only once the gate is open. Waiters take run.err
+		// and never reach the launch in ensureLocked.
+		run.err = &StartError{Code: CodeStartFailed, Server: b.opts.Server.Name, Reason: "backend exited during start"}
 	case b.closed:
 		b.beginStopLocked()
 		b.mu.Unlock()
 		b.finishStop(p, true) // Stop is waiting on run.done, so it sees the end
 		b.mu.Lock()
+	case onStartErr != nil:
+		reason := fmt.Sprintf("start: %v", onStartErr)
+		code := CodeStartFailed
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			code = CodeStartTimeout
+			reason = fmt.Sprintf("start did not finish within %s", b.opts.Server.StartTimeout)
+		}
+		b.beginStopLocked()
+		b.mu.Unlock()
+		p.kill()
+		b.mu.Lock()
+		// The gate opens in the same critical section that makes the Backend
+		// stopped: finishStop would let a caller launch in between.
+		run.err = &StartError{Code: code, Server: b.opts.Server.Name, Reason: reason}
+		b.openGateLocked(reason)
+		b.setStateLocked(StateStopped)
+		close(b.stopped)
 	default:
+		if !b.opts.Server.Resident() {
+			// A lazy Backend that Starts has earned a fresh gate. A Resident
+			// earns it only by staying up (see readLoop), or a Server that
+			// starts cleanly and dies at once would restart on the base gate
+			// forever.
+			b.fails = 0
+		}
+		b.lastReason = ""
+		b.retryAt.Store(0)
+		b.lastErr.Store(nil)
 		b.setStateLocked(StateRunning)
 		if b.holds == 0 {
 			b.armLocked() // a Start nobody holds work for still gets the timer
@@ -634,6 +666,7 @@ func (b *Backend) readLoop(p process) {
 	// until OnExit has cleared what belonged to this process: otherwise the
 	// cleanup would error the new process's calls.
 	uptime := time.Since(b.startedAt)
+	duringStart := b.starting != nil // OnStart was still running: a failed Start
 	b.beginStopLocked()
 	b.mu.Unlock()
 	p.kill() // what is left of the group, before a new Start can happen
@@ -643,12 +676,13 @@ func (b *Backend) readLoop(p process) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.opts.Server.Resident() {
+	if resident := b.opts.Server.Resident(); resident || duringStart {
 		// A Resident that dies waits out the gate like a failed Start, so a
 		// Server that crashes on arrival cannot restart in a tight loop. The
 		// gate grows with each crash and starts over only once the process had
-		// stayed up for as long as the longest gate (ADR 0004).
-		if uptime >= b.opts.BackoffMax {
+		// stayed up for as long as the longest gate (ADR 0004). A crash during
+		// a Start counts toward the gate for a lazy Backend too.
+		if resident && uptime >= b.opts.BackoffMax {
 			b.fails = 0
 		}
 		b.openGateLocked(fmt.Sprintf("backend exited: %v", err))
@@ -722,12 +756,10 @@ func waitGroupGone(pgid int) {
 	}
 }
 
-// start launches the process and runs initialize + initialized, all within
-// the start timeout.
+// start launches the process and runs initialize + initialized. ctx is the
+// Start's deadline, which OnStart's replay shares (ADR 0004).
 func (b *Backend) start(ctx context.Context) (process, json.RawMessage, error) {
 	name := b.opts.Server.Name
-	ctx, cancel := context.WithTimeout(ctx, b.opts.Server.StartTimeout)
-	defer cancel()
 	fail := func(code int, format string, a ...any) (process, json.RawMessage, error) {
 		return nil, nil, &StartError{Code: code, Server: name, Reason: fmt.Sprintf(format, a...)}
 	}

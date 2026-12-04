@@ -231,24 +231,31 @@ func (rt *serverRoute) unsubscribeBackend(uri string) {
 // on a Reap or a crash: the logging level and the subscriptions. It runs
 // after the replayed initialize, from the Start's own goroutine. Each request
 // holds the Backend only for as long as it is out, so subscriptions never
-// keep a Backend awake.
+// keep a Backend awake. It stops at the first request that fails because ctx
+// (the Start's deadline) ended; the caller reads ctx.Err().
 func (rt *serverRoute) replayAfterStart(ctx context.Context) {
 	level, uris := rt.replay.snapshot()
-	if level != nil {
-		rt.replayOne(ctx, methodSetLevel, level)
+	if level != nil && !rt.replayOne(ctx, methodSetLevel, level) {
+		return
 	}
 	for _, uri := range uris {
 		params, _ := json.Marshal(map[string]string{"uri": uri})
-		rt.replayOne(ctx, methodSubscribe, params)
+		if !rt.replayOne(ctx, methodSubscribe, params) {
+			return
+		}
 	}
 }
 
-func (rt *serverRoute) replayOne(ctx context.Context, method string, params json.RawMessage) {
+// replayOne sends one replayed request and reports whether replay goes on.
+// A Backend that answers with a JSON-RPC error only earns a WARN.
+func (rt *serverRoute) replayOne(ctx context.Context, method string, params json.RawMessage) bool {
 	resp, err := rt.ledger.Request(ctx, method, params)
 	switch {
 	case err != nil:
 		rt.log.Warn("replay after start failed", "method", method, "err", err)
+		return ctx.Err() == nil
 	case resp.Error != nil:
 		rt.log.Warn("backend refused a replayed request", "method", method, "err", resp.Error)
 	}
+	return true
 }

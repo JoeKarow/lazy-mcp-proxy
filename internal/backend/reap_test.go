@@ -2,6 +2,7 @@ package backend
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"sync"
@@ -109,6 +110,24 @@ func withBackoff(base, ceiling time.Duration) func(*Options) {
 }
 
 func asResident(o *Options) { o.Server.Lazy = false }
+
+func withOnStart(fn func(context.Context, json.RawMessage, func()) error) func(*Options) {
+	return func(o *Options) {
+		o.OnStart = func(ctx context.Context, r json.RawMessage, release func()) error { return fn(ctx, r, release) }
+	}
+}
+
+// dieInOnStart is an OnStart that waits for proceed, then ends the process the
+// way a crash does and returns only once the read loop has seen it.
+func dieInOnStart(env *fakeEnv, proceed <-chan struct{}) func(context.Context, json.RawMessage, func()) error {
+	return func(_ context.Context, _ json.RawMessage, release func()) error {
+		defer release()
+		<-proceed
+		env.last.Load().end()
+		synctest.Wait()
+		return nil
+	}
+}
 
 // newTestBackend is a Backend for Server "s" launched by env, with its
 // Options adjusted by mutate.

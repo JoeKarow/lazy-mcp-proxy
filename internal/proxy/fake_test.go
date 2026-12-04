@@ -19,6 +19,10 @@ package proxy_test
 //	--slow-list D      tools/list takes D longer ...
 //	--slow-list-after N  ... but only in a process started when the pid log already
 //	                   holds N starts (default 0: always)
+//	--setlevel-fault F  logging/setLevel hangs (F = hang) or exits the process
+//	                   (F = exit) instead of answering ...
+//	--setlevel-fault-after N  ... but only in a process started when the pid log
+//	                   already holds N starts (default 0: always)
 //	--pidlog PATH      append "start <pid> <pgid>" (and "child <pid>")
 //
 // With --pidlog the fake also records what it received, one line each:
@@ -137,6 +141,8 @@ func runFake(args []string) {
 	slowSubscribe := fs.Duration("slow-subscribe", 0, "")
 	slowList := fs.Duration("slow-list", 0, "")
 	slowAfter := fs.Int("slow-list-after", 0, "")
+	levelFault := fs.String("setlevel-fault", "", "")
+	levelFaultAfter := fs.Int("setlevel-fault-after", 0, "")
 	_ = fs.Parse(args)
 	recordPath = *pidlog
 
@@ -209,6 +215,14 @@ func runFake(args []string) {
 			}
 			if p, ok := req.GetParams().(*mcp.SetLoggingLevelParams); ok && method == "logging/setLevel" {
 				record("setlevel", p.Level)
+				if priorStarts >= *levelFaultAfter {
+					switch *levelFault {
+					case "hang":
+						<-ctx.Done()
+					case "exit":
+						os.Exit(3)
+					}
+				}
 			}
 			return next(ctx, method, req)
 		}

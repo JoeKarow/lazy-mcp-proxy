@@ -91,12 +91,19 @@ func (b routeBackend) Request(ctx context.Context, method string, params json.Ra
 
 // backendStarted finishes a Backend Start: replay is part of it (ADR 0004),
 // so the state the last process lost reaches the Backend before any caller
-// can send it a request. The Refresh follows, in the cache keeper.
-func (rt *serverRoute) backendStarted(initResult json.RawMessage, release func()) {
-	ctx, cancel := context.WithTimeout(rt.ctx, rt.srv.StartTimeout)
+// can send it a request. ctx is the Start's one deadline; a replay it cuts
+// short fails the Start, and the Backend then releases the hold itself. The
+// Refresh follows, in the cache keeper.
+func (rt *serverRoute) backendStarted(ctx context.Context, initResult json.RawMessage, release func()) error {
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	defer context.AfterFunc(rt.ctx, cancel)() // the route closing ends the replay too
 	rt.replayAfterStart(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	rt.cache.Started(initResult, release)
+	return nil
 }
 
 // routeOutbox is the ledger's outbox: Backend.Send (logged) and the Sessions'

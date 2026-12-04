@@ -135,11 +135,11 @@ func (rt *serverRoute) clientNotification(s *session, m *jsonrpc.Request) {
 // Plain requests are forwarded as they are.
 func (rt *serverRoute) forwardRecording(s *session, req *jsonrpc.Request) {
 	if req.Method != methodSetLevel {
-		rt.forward(s, req, nil)
+		rt.ledger.Forward(s.ctx, s, req, nil)
 		return
 	}
 	params := append(json.RawMessage(nil), req.Params...)
-	rt.forward(s, req, func(resp *jsonrpc.Response) {
+	rt.ledger.Forward(s.ctx, s, req, func(resp *jsonrpc.Response) {
 		if resp != nil && resp.Error == nil {
 			rt.replay.setLevel(params)
 		}
@@ -161,7 +161,7 @@ func uriOf(params json.RawMessage) string {
 func (rt *serverRoute) subscribe(s *session, req *jsonrpc.Request) {
 	uri := uriOf(req.Params)
 	if uri == "" {
-		rt.forward(s, req, nil)
+		rt.ledger.Forward(s.ctx, s, req, nil)
 		return
 	}
 	action, pending := rt.replay.subscribe(s.id, uri)
@@ -170,7 +170,7 @@ func (rt *serverRoute) subscribe(s *session, req *jsonrpc.Request) {
 	}
 	switch action {
 	case subForward:
-		rt.forward(s, req, func(resp *jsonrpc.Response) {
+		rt.ledger.Forward(s.ctx, s, req, func(resp *jsonrpc.Response) {
 			rerr := errSubscribeLost(rt.srv.Name)
 			if resp != nil {
 				rerr = resp.Error

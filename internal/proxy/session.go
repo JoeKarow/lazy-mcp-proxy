@@ -357,7 +357,7 @@ func (rt *serverRoute) answerList(s *session, req *jsonrpc.Request) {
 	result, rerr, forward := rt.cachedAnswer(s.ctx, req.Method)
 	switch {
 	case forward:
-		rt.forward(s, req, nil)
+		rt.ledger.Forward(s.ctx, s, req, nil)
 	case rerr != nil:
 		s.reply(&jsonrpc.Response{ID: req.ID, Error: rerr})
 	default:

@@ -91,13 +91,6 @@ func (rt *serverRoute) acquire(ctx context.Context) (release func(), err error) 
 	return rt.backend.Acquire(ctx)
 }
 
-// forward sends a Session's request to the Backend through the ledger. It runs
-// off the Session's read loop because it may wait for a Start. done, if set,
-// runs once when the request ends however it ends (see ledger.Forward).
-func (rt *serverRoute) forward(s *session, req *jsonrpc.Request, done func(*jsonrpc.Response)) {
-	rt.ledger.Forward(s.ctx, s, req, done)
-}
-
 // request is a request of the proxy's own to the running Backend.
 func (rt *serverRoute) request(ctx context.Context, method string, params json.RawMessage) (*jsonrpc.Response, error) {
 	return rt.ledger.Request(ctx, method, params)

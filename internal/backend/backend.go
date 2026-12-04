@@ -78,6 +78,9 @@ type Options struct {
 	// ParentEnv is the environment the Backend's safe set is taken from.
 	// Default os.Environ().
 	ParentEnv []string
+	// Resident marks a Resident Server's Backend: never Reaped, and kept up by
+	// RunResident (ADR 0004).
+	Resident bool
 
 	// OnMessage receives every message the Backend sends after Start:
 	// responses, notifications and server-to-client requests. It runs on the
@@ -168,11 +171,17 @@ type Backend struct {
 	idleGen    uint64      // invalidates a timer that already fired
 	stopped    chan struct{}
 	closed     bool
+
+	// Resident loop (RunResident): crashed signals a crash to it, quit is
+	// closed by Stop, residentDone closes when the loop has returned.
+	crashed      chan struct{}
+	quit         chan struct{}
+	residentDone chan struct{}
 }
 
 // New returns a stopped Backend.
 func New(opts Options) *Backend {
-	b := &Backend{opts: opts, log: opts.Logger}
+	b := &Backend{opts: opts, log: opts.Logger, quit: make(chan struct{})}
 	b.launchFn = b.launch
 	if b.log == nil {
 		b.log = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -413,7 +422,7 @@ func (b *Backend) openGateLocked(reason string) {
 // already fired but not yet taken the lock is cancelled by the generation.
 func (b *Backend) armLocked() {
 	b.disarmLocked()
-	if b.opts.Server.Idle <= 0 {
+	if b.opts.Resident || b.opts.Server.Idle <= 0 {
 		return
 	}
 	gen := b.idleGen
@@ -464,6 +473,53 @@ func (b *Backend) finishStop(p process, graceful bool) {
 	b.mu.Unlock()
 }
 
+// RunResident starts the loop that keeps a Resident Backend up without a
+// request (ADR 0004): it Starts now, and after a crash or failed Start waits
+// for the backoff gate to close and Starts again. It returns at once and the
+// loop ends when Stop is called, which waits for it. Call it once, after New.
+func (b *Backend) RunResident() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed || b.residentDone != nil {
+		return
+	}
+	b.residentDone = make(chan struct{})
+	b.crashed = make(chan struct{}, 1)
+	go b.residentLoop(b.residentDone)
+}
+
+func (b *Backend) residentLoop(done chan struct{}) {
+	defer close(done)
+	for {
+		if err := b.Ensure(context.Background()); err != nil {
+			if errors.Is(err, ErrClosed) {
+				return
+			}
+			b.waitGate()
+			continue
+		}
+		select {
+		case <-b.crashed:
+		case <-b.quit:
+			return
+		}
+	}
+}
+
+// waitGate sleeps until the backoff gate closes, or until Stop.
+func (b *Backend) waitGate() {
+	wait := time.Until(b.Status().RetryAt) // zero RetryAt gives a negative wait
+	if wait <= 0 {
+		return
+	}
+	t := time.NewTimer(wait)
+	defer t.Stop()
+	select {
+	case <-t.C:
+	case <-b.quit:
+	}
+}
+
 // Send writes a message to the running Backend.
 func (b *Backend) Send(ctx context.Context, msg jsonrpc.Message) error {
 	b.mu.Lock()
@@ -480,8 +536,12 @@ func (b *Backend) Send(ctx context.Context, msg jsonrpc.Message) error {
 // refuses later Starts.
 func (b *Backend) Stop() {
 	b.mu.Lock()
+	if !b.closed {
+		close(b.quit)
+	}
 	b.closed = true
 	b.disarmLocked()
+	defer b.waitResident() // runs after the switch below has ended the process
 	switch b.state {
 	case StateRunning:
 		p := b.beginStopLocked()
@@ -498,6 +558,16 @@ func (b *Backend) Stop() {
 		<-done
 	default:
 		b.mu.Unlock()
+	}
+}
+
+// waitResident waits for the Resident loop, if one runs, to return.
+func (b *Backend) waitResident() {
+	b.mu.Lock()
+	done := b.residentDone
+	b.mu.Unlock()
+	if done != nil {
+		<-done
 	}
 }
 
@@ -523,6 +593,18 @@ func (b *Backend) readLoop(p process) {
 	b.mu.Unlock()
 	b.finishStop(p, false)
 	b.log.Warn("backend exited", "server", b.opts.Server.Name, "err", err)
+	if b.opts.Resident {
+		// A Resident that dies waits out the gate like a failed Start, so a
+		// Server that crashes on arrival cannot restart in a tight loop.
+		b.mu.Lock()
+		b.openGateLocked(fmt.Sprintf("backend exited: %v", err))
+		crashed := b.crashed
+		b.mu.Unlock()
+		select {
+		case crashed <- struct{}{}:
+		default:
+		}
+	}
 	if b.opts.OnExit != nil {
 		b.opts.OnExit(err)
 	}

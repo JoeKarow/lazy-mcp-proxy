@@ -63,14 +63,20 @@ func (rt *serverRoute) serverRequest(m *jsonrpc.Request) {
 		rt.answerBackend(m.ID, nil, rt.rpcErr(jsonrpc.CodeMethodNotFound, "method not found: "+m.Method))
 		return
 	}
-	s := rt.target(capability)
+	// Picking the Session and registering the call are one critical section:
+	// if the call that triggered this request ended in between, settle would
+	// run before the registration and strand it until the timeout.
+	release := rt.backend.Hold()
+	rt.mu.Lock()
+	s := rt.targetLocked(capability)
 	if s == nil {
+		rt.mu.Unlock()
+		release()
 		rt.answerBackend(m.ID, nil, rt.rpcErr(jsonrpc.CodeMethodNotFound,
 			fmt.Sprintf("%s needs exactly one Session with a request In flight that advertised %s", m.Method, capability)))
 		return
 	}
-	call := &serverCall{sess: s, backendID: m.ID, clientID: s.nextServerID(), release: rt.backend.Hold()}
-	rt.mu.Lock()
+	call := &serverCall{sess: s, backendID: m.ID, clientID: s.nextServerID(), release: release}
 	rt.srvCalls[callKey{s, call.clientID}] = call
 	rt.srvByID[call.backendID] = call
 	call.timer = time.AfterFunc(rt.p.timing.ServerRequestTimeout, func() { rt.serverCallTimedOut(call) })
@@ -91,6 +97,10 @@ func (rt *serverRoute) serverRequest(m *jsonrpc.Request) {
 func (rt *serverRoute) target(capability string) *session {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
+	return rt.targetLocked(capability)
+}
+
+func (rt *serverRoute) targetLocked(capability string) *session {
 	var sole *session
 	for _, c := range rt.inFlight {
 		if c.sess == nil || c.cancelled { // the proxy's own, or abandoned

@@ -787,6 +787,21 @@ func TestLedgerCancelBeforeSend(t *testing.T) {
 	}
 }
 
+func TestLedgerRootsChangedGoesOnlyFromTheSessionARootsRequestWouldGoTo(t *testing.T) {
+	e := newLedgerEnv(t)
+	a, b := newSess("a", "roots"), newSess("b", "roots")
+	e.l.RootsChanged(a, nil) // nothing In flight
+	e.l.Forward(context.Background(), a, &jsonrpc.Request{ID: cid(1), Method: "tools/call"}, nil)
+	e.l.RootsChanged(b, nil) // b has nothing In flight
+	if n := len(e.out.backendRequests(methodRootsChanged)); n != 0 {
+		t.Fatalf("roots/list_changed reached the Backend %d times from a Session that is not the target", n)
+	}
+	e.l.RootsChanged(a, nil)
+	if n := len(e.out.backendRequests(methodRootsChanged)); n != 1 {
+		t.Fatalf("roots/list_changed from the target reached the Backend %d times, want 1", n)
+	}
+}
+
 func TestLedgerCancelOfAWaitEndsItWithoutAReply(t *testing.T) {
 	e := newLedgerEnv(t)
 	s := newSess("a")

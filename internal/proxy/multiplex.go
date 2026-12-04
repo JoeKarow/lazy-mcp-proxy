@@ -118,12 +118,7 @@ func (rt *serverRoute) clientNotification(s *session, m *jsonrpc.Request) {
 		_ = json.Unmarshal(m.Params, &p)
 		rt.ledger.ClientCancelled(s, id, p.Reason)
 	case methodRootsChanged:
-		if t := rt.ledger.Target("roots"); t == nil || t.ID() != s.id { // only a Session a roots/list could go to
-			return
-		}
-		if err := rt.sendBackend(context.Background(), s.id, &jsonrpc.Request{Method: m.Method, Params: m.Params}); err != nil {
-			rt.log.Debug("notification dropped, no backend running", "method", m.Method)
-		}
+		rt.ledger.RootsChanged(s, m.Params)
 	}
 	// initialized and the rest are not forwarded: the proxy initialised the
 	// Backend itself.

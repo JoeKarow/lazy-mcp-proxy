@@ -597,12 +597,18 @@ func (l *ledger) ServerRequest(m *jsonrpc.Request) {
 	}
 }
 
-// Target is the Session a Backend request needing capability would go to, or
-// nil.
-func (l *ledger) Target(capability string) ledgerSession {
+// RootsChanged forwards a Session's roots/list_changed to the Backend, but only
+// when that Session is the one a roots/list would go to.
+func (l *ledger) RootsChanged(s ledgerSession, params json.RawMessage) {
 	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.targetLocked(capability)
+	t := l.targetLocked("roots")
+	l.mu.Unlock()
+	if t == nil || t.ID() != s.ID() {
+		return
+	}
+	if err := l.out.SendBackend(context.Background(), s.ID(), &jsonrpc.Request{Method: methodRootsChanged, Params: params}); err != nil {
+		l.log.Debug("notification dropped, no backend running", "method", methodRootsChanged)
+	}
 }
 
 // targetLocked is the only Session with a request In flight, if it advertised

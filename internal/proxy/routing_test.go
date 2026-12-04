@@ -427,6 +427,26 @@ func TestLoggingMessagesGoToEverySession(t *testing.T) {
 	}
 }
 
+func TestEndingASessionAfterAReapSendsNothingToTheStoppedBackend(t *testing.T) {
+	t.Parallel()
+	h := startProxy(t, map[string]fakeSpec{"s": {Args: []string{"--subscribe"}, Idle: reapIdle}})
+	cs := h.Connect("s")
+	if err := cs.Subscribe(context.Background(), &mcp.SubscribeParams{URI: "file:///watched"}); err != nil {
+		t.Fatal(err)
+	}
+	start := waitStarts(t, h, "s", 1)[0]
+	waitGone(t, start.Pgid, 10*time.Second)
+	before := h.waitStatus("stopped after the Reap", func(b statusBody) bool { return b.Servers["s"].State == "stopped" }).Servers["s"]
+
+	_ = cs.Close()
+	h.waitStatus("the Session gone", func(b statusBody) bool { return b.Servers["s"].Sessions == 0 })
+	time.Sleep(200 * time.Millisecond) // the unsubscribe, if any, runs off the closing goroutine
+	after := h.status().Servers["s"]
+	if after.State != "stopped" || string(after.LastUsed) != string(before.LastUsed) {
+		t.Errorf("after ending the Session: state %s, last_used %s; want stopped and last_used still %s", after.State, after.LastUsed, before.LastUsed)
+	}
+}
+
 func TestResourceUpdatedGoesToSubscribersAndEndingASessionUnsubscribes(t *testing.T) {
 	t.Parallel()
 	const uri = "file:///watched"

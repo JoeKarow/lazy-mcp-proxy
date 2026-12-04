@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/JoeKarow/lazy-mcp-proxy/internal/backend"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 )
 
@@ -222,6 +223,9 @@ func (rt *serverRoute) dropSubscriptions(sid string) {
 // unsubscribeBackend tells a running Backend to drop a URI. A stopped one
 // has already forgotten it, and this never starts one.
 func (rt *serverRoute) unsubscribeBackend(uri string) {
+	if rt.backend.State() != backend.StateRunning {
+		return // nothing to undo, and a Hold would bump last-used for nothing
+	}
 	ctx, cancel := context.WithTimeout(rt.ctx, 10*time.Second)
 	defer cancel()
 	params, _ := json.Marshal(map[string]string{"uri": uri})

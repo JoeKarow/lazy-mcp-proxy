@@ -37,9 +37,9 @@ const (
 // ProtocolVersion is the protocol version the proxy offers every Backend.
 const ProtocolVersion = "2025-06-18"
 
-// DefaultStopWait is how long a stopping Backend gets to exit after SIGTERM
+// defaultStopWait is how long a stopping Backend gets to exit after SIGTERM
 // before its process group is SIGKILLed.
-const DefaultStopWait = 5 * time.Second
+const defaultStopWait = 5 * time.Second
 
 // stderrLineCap bounds one logged stderr line; the rest of a longer line is dropped.
 const stderrLineCap = 64 * 1024
@@ -67,9 +67,8 @@ type Options struct {
 	Logger  *slog.Logger // the Server's own: it already carries server=<name>
 	Version string       // proxy version, sent as clientInfo.version
 
-	// StartTimeout overrides Server.StartTimeout when non-zero.
-	StartTimeout time.Duration
-	// StopWait overrides DefaultStopWait when non-zero.
+	// StopWait is how long a stopping Backend gets after SIGTERM before its
+	// process group is SIGKILLed. Default 5s.
 	StopWait time.Duration
 	// BackoffBase and BackoffMax bound the failed-Start gate: base, 2x base,
 	// 4x base ... capped at max. Defaults 1s and 60s.
@@ -78,9 +77,6 @@ type Options struct {
 	// ParentEnv is the environment the Backend's safe set is taken from.
 	// Default os.Environ().
 	ParentEnv []string
-	// Resident marks a Resident Server's Backend: never Reaped, and kept up by
-	// RunResident (ADR 0004).
-	Resident bool
 
 	// OnMessage receives every message the Backend sends after Start:
 	// responses, notifications and server-to-client requests. It runs on the
@@ -196,11 +192,8 @@ func New(opts Options) *Backend {
 	if b.opts.ParentEnv == nil {
 		b.opts.ParentEnv = os.Environ()
 	}
-	if b.opts.StartTimeout == 0 {
-		b.opts.StartTimeout = opts.Server.StartTimeout
-	}
 	if b.opts.StopWait == 0 {
-		b.opts.StopWait = DefaultStopWait
+		b.opts.StopWait = defaultStopWait
 	}
 	if b.opts.BackoffBase == 0 {
 		b.opts.BackoffBase = time.Second
@@ -412,7 +405,7 @@ func (b *Backend) runStart(run *startRun) {
 		b.mu.Unlock()
 		return
 	}
-	if !b.opts.Resident {
+	if !b.opts.Server.Resident() {
 		// A lazy Backend that Starts has earned a fresh gate. A Resident
 		// earns it only by staying up (see readLoop), or a Server that starts
 		// cleanly and dies at once would restart on the base gate forever.
@@ -475,7 +468,7 @@ func (b *Backend) openGateLocked(reason string) {
 // already fired but not yet taken the lock is cancelled by the generation.
 func (b *Backend) armLocked() {
 	b.disarmLocked()
-	if b.opts.Resident || b.opts.Server.Idle <= 0 {
+	if b.opts.Server.Resident() || b.opts.Server.Idle <= 0 {
 		return
 	}
 	gen := b.idleGen
@@ -655,7 +648,7 @@ func (b *Backend) readLoop(p process) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.opts.Resident {
+	if b.opts.Server.Resident() {
 		// A Resident that dies waits out the gate like a failed Start, so a
 		// Server that crashes on arrival cannot restart in a tight loop. The
 		// gate grows with each crash and starts over only once the process had
@@ -667,7 +660,7 @@ func (b *Backend) readLoop(p process) {
 	}
 	b.setStateLocked(StateStopped)
 	close(b.stopped)
-	if b.opts.Resident {
+	if b.opts.Server.Resident() {
 		select {
 		case b.crashed <- struct{}{}:
 		default:
@@ -738,7 +731,7 @@ func waitGroupGone(pgid int) {
 // the start timeout.
 func (b *Backend) start(ctx context.Context) (process, json.RawMessage, error) {
 	name := b.opts.Server.Name
-	ctx, cancel := context.WithTimeout(ctx, b.opts.StartTimeout)
+	ctx, cancel := context.WithTimeout(ctx, b.opts.Server.StartTimeout)
 	defer cancel()
 	fail := func(code int, format string, a ...any) (process, json.RawMessage, error) {
 		return nil, nil, &StartError{Code: code, Server: name, Reason: fmt.Sprintf(format, a...)}
@@ -767,7 +760,7 @@ func (b *Backend) start(ctx context.Context) (process, json.RawMessage, error) {
 		return p, o.result, nil
 	case <-ctx.Done():
 		p.kill()
-		return fail(CodeStartTimeout, "no initialize response within %s", b.opts.StartTimeout)
+		return fail(CodeStartTimeout, "no initialize response within %s", b.opts.Server.StartTimeout)
 	}
 }
 

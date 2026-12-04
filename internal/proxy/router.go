@@ -63,11 +63,10 @@ func newServerRoute(p *Proxy, srv *config.Server) *serverRoute {
 		OnMessage: rt.fromBackend,
 		OnStart:   rt.backendStarted,
 		OnExit:    rt.backendExited,
-		StopWait:  p.timing.StopWait,
-		Resident:  srv.Resident(),
+		StopWait:  p.stopWait,
 
-		BackoffBase: p.timing.BackoffBase,
-		BackoffMax:  p.timing.BackoffMax,
+		BackoffBase: p.backoffBase,
+		BackoffMax:  p.backoffMax,
 	})
 	rt.ledger = newLedger(ledgerConfig{
 		server:  srv.Name,

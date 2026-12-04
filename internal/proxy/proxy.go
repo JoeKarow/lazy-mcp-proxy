@@ -39,13 +39,11 @@ type Options struct {
 	// ServerRequestTimeout is how long a Backend's request to a Session may
 	// go unanswered before it is errored with -32012. Default 10 min.
 	ServerRequestTimeout time.Duration
-	// BackoffBase and BackoffMax bound the failed-Start gate: base, 2x base,
-	// 4x base ... capped at max. Defaults 1s and 60s.
+	// BackoffBase, BackoffMax and StopWait go to every Backend as they are,
+	// zero included: the Backend owns their defaults.
 	BackoffBase time.Duration
 	BackoffMax  time.Duration
-	// StopWait is how long a stopping Backend gets after SIGTERM before its
-	// process group is SIGKILLed. Default 5s.
-	StopWait time.Duration
+	StopWait    time.Duration
 
 	// CacheDir holds the Cache entries. Default os.UserCacheDir()/lazy-mcp-proxy.
 	CacheDir string
@@ -60,9 +58,6 @@ type Timing struct {
 	CancelGrace   time.Duration
 	// ServerRequestTimeout is how long a Backend request to a Session may go unanswered.
 	ServerRequestTimeout time.Duration
-	BackoffBase          time.Duration
-	BackoffMax           time.Duration
-	StopWait             time.Duration
 }
 
 // Proxy is the HTTP handler for every configured Server.
@@ -72,6 +67,9 @@ type Proxy struct {
 	version string
 	timing  Timing
 	now     func() time.Time
+
+	// Test overrides, passed straight to every Backend, which owns the defaults.
+	backoffBase, backoffMax, stopWait time.Duration
 
 	cacheStore *cache.Store // nil when the cache directory is unusable
 
@@ -96,10 +94,10 @@ func New(opts Options) (*Proxy, error) {
 			SessionExpiry:        orDefault(opts.SessionExpiry, time.Hour),
 			CancelGrace:          orDefault(opts.CancelGrace, 30*time.Second),
 			ServerRequestTimeout: orDefault(opts.ServerRequestTimeout, 10*time.Minute),
-			BackoffBase:          orDefault(opts.BackoffBase, time.Second),
-			BackoffMax:           orDefault(opts.BackoffMax, time.Minute),
-			StopWait:             orDefault(opts.StopWait, backend.DefaultStopWait),
 		},
+		backoffBase: opts.BackoffBase,
+		backoffMax:  opts.BackoffMax,
+		stopWait:    opts.StopWait,
 	}
 	if p.log == nil {
 		p.log = slog.New(slog.NewTextHandler(io.Discard, nil))

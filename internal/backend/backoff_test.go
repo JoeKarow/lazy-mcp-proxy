@@ -209,7 +209,7 @@ func TestCrashGoesToStoppedAndDoesNotRestartWhileIdle(t *testing.T) {
 		env := &fakeEnv{}
 		var exits atomic.Int32
 		b := New(Options{
-			Server: &config.Server{Name: "s", Idle: testIdle, StartTimeout: 30 * time.Second},
+			Server: &config.Server{Name: "s", Lazy: true, Idle: testIdle, StartTimeout: 30 * time.Second},
 			OnExit: func(error) { exits.Add(1) },
 		})
 		b.launchFn = env.launch
@@ -259,7 +259,7 @@ func TestOnExitRunsBeforeANewStartCanBegin(t *testing.T) {
 		env := &fakeEnv{}
 		exitGate := make(chan struct{})
 		b := New(Options{
-			Server: &config.Server{Name: "s", Idle: testIdle, StartTimeout: 30 * time.Second},
+			Server: &config.Server{Name: "s", Lazy: true, Idle: testIdle, StartTimeout: 30 * time.Second},
 			OnExit: func(error) { <-exitGate },
 		})
 		b.launchFn = env.launch

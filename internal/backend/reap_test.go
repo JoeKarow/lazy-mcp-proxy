@@ -108,12 +108,12 @@ func withBackoff(base, ceiling time.Duration) func(*Options) {
 	return func(o *Options) { o.BackoffBase, o.BackoffMax = base, ceiling }
 }
 
-func asResident(o *Options) { o.Resident = true }
+func asResident(o *Options) { o.Server.Lazy = false }
 
 // newTestBackend is a Backend for Server "s" launched by env, with its
 // Options adjusted by mutate.
 func newTestBackend(t *testing.T, env *fakeEnv, mutate ...func(*Options)) *Backend {
-	opts := Options{Server: &config.Server{Name: "s", Idle: testIdle, StartTimeout: 30 * time.Second}}
+	opts := Options{Server: &config.Server{Name: "s", Lazy: true, Idle: testIdle, StartTimeout: 30 * time.Second}}
 	for _, m := range mutate {
 		m(&opts)
 	}
@@ -130,6 +130,19 @@ func newTestBackend(t *testing.T, env *fakeEnv, mutate ...func(*Options)) *Backe
 		b.Stop()
 	})
 	return b
+}
+
+// The Backend owns its defaults: a zero Options takes the gate and the stop
+// wait itself, and a Resident Server is read off the Server.
+func TestNewTakesItsOwnDefaults(t *testing.T) {
+	b := newTestBackend(t, &fakeEnv{})
+	if b.opts.BackoffBase != time.Second || b.opts.BackoffMax != time.Minute || b.opts.StopWait != 5*time.Second {
+		t.Errorf("defaults = base %v max %v stop wait %v, want 1s 1m0s 5s", b.opts.BackoffBase, b.opts.BackoffMax, b.opts.StopWait)
+	}
+	b = newTestBackend(t, &fakeEnv{}, withBackoff(time.Millisecond, 2*time.Millisecond), func(o *Options) { o.StopWait = time.Second })
+	if b.opts.BackoffBase != time.Millisecond || b.opts.BackoffMax != 2*time.Millisecond || b.opts.StopWait != time.Second {
+		t.Errorf("overrides = base %v max %v stop wait %v", b.opts.BackoffBase, b.opts.BackoffMax, b.opts.StopWait)
+	}
 }
 
 func TestReapsAfterIdleWithNothingInFlight(t *testing.T) {

@@ -2,10 +2,7 @@ package proxy
 
 import (
 	"encoding/json"
-	"fmt"
 	"sync"
-
-	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 )
 
 // replayState is what a Reap or a crash makes a Backend forget and a Start
@@ -180,11 +177,4 @@ func (r *replayState) holders(uri string) []string {
 		out = append(out, sid)
 	}
 	return out
-}
-
-// errSubscribeLost is the outcome for a Session waiting on a first subscribe
-// that never got an answer (its request was cancelled or abandoned).
-func errSubscribeLost(server string) error {
-	return &jsonrpc.Error{Code: jsonrpc.CodeInternalError,
-		Message: fmt.Sprintf("server %q: the subscribe this one waited for did not complete", server)}
 }

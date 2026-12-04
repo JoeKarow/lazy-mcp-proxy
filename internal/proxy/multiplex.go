@@ -167,7 +167,8 @@ func (rt *serverRoute) subscribe(s *session, req *jsonrpc.Request) {
 	switch action {
 	case subForward:
 		rt.ledger.Forward(s.ctx, s, req, func(resp *jsonrpc.Response) {
-			rerr := errSubscribeLost(rt.srv.Name)
+			// nil resp: the request was cancelled or abandoned, so those waiting on it fail
+			var rerr error = rpcErrorFor(rt.srv.Name, jsonrpc.CodeInternalError, "the subscribe this one waited for did not complete")
 			if resp != nil {
 				rerr = resp.Error
 			}
@@ -188,19 +189,14 @@ func (rt *serverRoute) subscribe(s *session, req *jsonrpc.Request) {
 			}
 			return
 		}
-		s.reply(&jsonrpc.Response{ID: req.ID, Result: subscribeResult(pending.rerr), Error: pending.rerr})
+		resp := &jsonrpc.Response{ID: req.ID, Error: pending.rerr}
+		if pending.rerr == nil {
+			resp.Result = json.RawMessage(`{}`)
+		}
+		s.reply(resp)
 	default:
 		s.reply(&jsonrpc.Response{ID: req.ID, Result: json.RawMessage(`{}`)})
 	}
-}
-
-// subscribeResult is the result that goes with a subscribe outcome: {} unless
-// it failed.
-func subscribeResult(rerr error) json.RawMessage {
-	if rerr != nil {
-		return nil
-	}
-	return json.RawMessage(`{}`)
 }
 
 // unsubscribe handles resources/unsubscribe: the Backend hears of it only

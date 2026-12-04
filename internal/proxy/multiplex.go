@@ -390,18 +390,25 @@ func (rt *serverRoute) backendProgress(params json.RawMessage) {
 	if json.Unmarshal(top["progressToken"], &token) != nil {
 		return
 	}
+	// cancelled is guarded by rt.mu, so what is needed is copied under it.
+	var (
+		sess    *session
+		origTok json.RawMessage
+	)
 	rt.mu.Lock()
-	call := rt.tokens[token]
+	if call := rt.tokens[token]; call != nil && !call.cancelled {
+		sess, origTok = call.sess, call.origTok
+	}
 	rt.mu.Unlock()
-	if call == nil || call.cancelled {
+	if sess == nil {
 		return // finished, or nobody wants it
 	}
-	top["progressToken"] = call.origTok
+	top["progressToken"] = origTok
 	out, err := json.Marshal(top)
 	if err != nil {
 		return
 	}
-	call.sess.notify(methodProgress, out)
+	sess.notify(methodProgress, out)
 }
 
 // --- Backend notifications ----------------------------------------------------

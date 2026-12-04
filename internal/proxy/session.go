@@ -288,8 +288,16 @@ func (s *session) begin(w http.ResponseWriter) bool {
 	return true
 }
 
-// serveBegun hands a request that begin counted to the transport.
+// serveBegun hands a request that begin counted to the transport, unless the
+// Session ended (a DELETE, a Backend exit) while its body was arriving.
 func (s *session) serveBegun(w http.ResponseWriter, r *http.Request, body []byte) {
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	if closed {
+		s.route.writeRPCError(w, http.StatusNotFound, nil, codeUnknownSession, "session not found")
+		return
+	}
 	if body != nil {
 		r.Body = io.NopCloser(bytes.NewReader(body))
 	}

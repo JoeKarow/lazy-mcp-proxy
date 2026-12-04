@@ -88,7 +88,9 @@ func newCacheKeeper(cfg cacheKeeperConfig) *cacheKeeper {
 // Close stops the keeper and waits for the Refreshes and relists still
 // running, so no write lands after it returns.
 func (k *cacheKeeper) Close() {
+	k.mu.Lock() // a Refresh registers before this, or sees the keeper closed
 	k.cancel()
+	k.mu.Unlock()
 	k.wg.Wait()
 }
 
@@ -197,36 +199,59 @@ func (k *cacheKeeper) Answer(ctx context.Context, method string) (result json.Ra
 }
 
 // refreshWait gets the Backend running (a Start Refreshes by itself) and
-// returns once a Refresh has had its say on whatever stale says is stale.
-// The error is a failed Start; the caller then falls back to stale values.
+// returns once a Refresh has had its say on whatever stale says is stale. When
+// the Backend is up and no Refresh runs, it starts one the way Started does
+// (under the keeper's context, tracked for Close, holding the Backend), so the
+// caller only waits and cancelling its own ctx never cuts a Refresh short for
+// the others. The error is a failed Start or a closed keeper; the caller then
+// falls back to stale values.
 func (k *cacheKeeper) refreshWait(ctx context.Context, stale func(*cache.Entry) bool) error {
 	release, err := k.be.Acquire(ctx)
 	if err != nil {
 		k.log.Warn("cache refresh could not start the backend", "err", err)
 		return err
 	}
-	defer release() // the hold keeps the Backend up for the wait
 	k.mu.Lock()
-	if ch := k.refreshing; ch != nil {
+	ch := k.refreshing
+	switch {
+	case ch != nil:
+		release() // the running Refresh holds the Backend
+	case !stale(k.entry): // the Start's own Refresh finished while we were acquiring
 		k.mu.Unlock()
-		select {
-		case <-ch:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
+		release()
 		return nil
-	}
-	if !stale(k.entry) { // the Start's own Refresh finished while we were acquiring
+	case k.ctx.Err() != nil:
 		k.mu.Unlock()
-		return nil
+		release()
+		return k.ctx.Err()
+	default:
+		ch = k.startRefreshLocked(k.initResult, release) // the Refresh owns the hold now
 	}
+	k.mu.Unlock()
+	select {
+	case <-ch:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// startRefreshLocked registers a Refresh with initResult and runs it in the
+// background under the keeper's context, bounded by the start timeout, then
+// releases hold. k.mu is held and the keeper is open.
+func (k *cacheKeeper) startRefreshLocked(initResult json.RawMessage, hold func()) chan struct{} {
 	ch := make(chan struct{})
 	k.refreshing = ch
-	initResult := k.initResult
-	k.mu.Unlock()
-	defer k.end(ch)
-	k.refresh(ctx, initResult)
-	return nil
+	k.wg.Add(1) // Close waits, so no write lands after shutdown
+	ctx, cancel := context.WithTimeout(k.ctx, k.startTimeout)
+	go func() {
+		defer k.wg.Done()
+		defer hold()
+		defer k.end(ch)
+		defer cancel()
+		k.refresh(ctx, initResult)
+	}()
+	return ch
 }
 
 // Started runs a Refresh after every Backend Start, with that Start's
@@ -234,25 +259,14 @@ func (k *cacheKeeper) refreshWait(ctx context.Context, stale func(*cache.Entry) 
 // registers the Refresh before it returns, so callers who share the Start wait
 // for it.
 func (k *cacheKeeper) Started(initResult json.RawMessage, release func()) {
-	ch := make(chan struct{})
 	k.mu.Lock()
+	defer k.mu.Unlock()
 	if k.ctx.Err() != nil {
-		k.mu.Unlock()
 		release()
 		return
 	}
 	k.initResult = initResult
-	k.refreshing = ch
-	k.wg.Add(1) // Close waits, so no write lands after shutdown
-	k.mu.Unlock()
-	ctx, cancel := context.WithTimeout(k.ctx, k.startTimeout)
-	go func() {
-		defer k.wg.Done()
-		defer release()
-		defer k.end(ch)
-		defer cancel()
-		k.refresh(ctx, initResult)
-	}()
+	k.startRefreshLocked(initResult, release)
 }
 
 // refresh asks the running Backend for each list its capabilities advertise

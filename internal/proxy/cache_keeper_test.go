@@ -636,6 +636,88 @@ func TestKeeperCloseWaitsForARunningRefresh(t *testing.T) {
 	}
 }
 
+// expiredRefreshEnv is a filled keeper whose Backend runs and whose entry has
+// expired, with tools/list blocked in the Backend, so the next Answer starts a
+// Refresh from the caller's side.
+func expiredRefreshEnv(t *testing.T) *keeperEnv {
+	t.Helper()
+	e := newKeeperEnv(t, initAll, nil)
+	e.fill()
+	e.clk.advance(2 * keeperMaxAge)
+	e.be.set(func() {
+		e.be.block[toolsList] = true
+		e.be.lists[toolsList] = `{"tools":[{"name":"b"}]}`
+	})
+	return e
+}
+
+func TestKeeperCloseWaitsForARefreshACallerTriggered(t *testing.T) {
+	t.Parallel()
+	e := expiredRefreshEnv(t)
+	e.be.set(func() { e.be.ignoreCtx = true })
+	answered := make(chan struct{})
+	go func() { e.k.Answer(context.Background(), toolsList); close(answered) }()
+	<-e.be.entered
+
+	closed := make(chan struct{})
+	go func() { e.k.Close(); close(closed) }()
+	select {
+	case <-closed:
+		t.Fatal("Close returned while the caller's Refresh was still running")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(e.be.release)
+	<-closed
+	if got := string(e.k.current().Lists[toolsList].Result); got != `{"tools":[{"name":"b"}]}` {
+		t.Errorf("entry holds %q after Close, want the Refresh's write", got)
+	}
+	<-answered
+	if e.be.heldNow() != 0 {
+		t.Errorf("%d holds left, want 0", e.be.heldNow())
+	}
+}
+
+func TestKeeperCallerCancellingDoesNotCutShortAnotherCallersRefresh(t *testing.T) {
+	t.Parallel()
+	e := expiredRefreshEnv(t)
+	first, cancel := context.WithCancel(context.Background())
+	firstDone := make(chan struct{})
+	go func() { e.k.Answer(first, toolsList); close(firstDone) }() // starts the Refresh
+	<-e.be.entered
+	got := make(chan string, 1)
+	go func() {
+		res, _, _ := e.k.Answer(context.Background(), toolsList)
+		got <- string(res)
+	}()
+	waitFor(t, "the second caller to wait on the Refresh", func() bool { return e.be.acquired() == 3 })
+
+	cancel()
+	<-firstDone
+	close(e.be.release)
+	if res := <-got; res != `{"tools":[{"name":"b"}]}` {
+		t.Errorf("the second caller got %q, want the Refresh's fresh list", res)
+	}
+	if n := e.be.count(toolsList); n != 2 { // the fill, then one Refresh
+		t.Errorf("%d tools/list requests, want 2: the cancelled caller's Refresh must not repeat", n)
+	}
+	waitFor(t, "the Refresh to release its hold", func() bool { return e.be.heldNow() == 0 })
+}
+
+func TestKeeperCallerRefreshAfterCloseDoesNotStart(t *testing.T) {
+	t.Parallel()
+	e := expiredRefreshEnv(t)
+	e.k.Close()
+	if err := e.k.refreshWait(context.Background(), e.k.initializeStale); err == nil {
+		t.Error("refreshWait after Close started a Refresh")
+	}
+	if n := e.be.count(toolsList); n != 1 { // only the fill
+		t.Errorf("%d tools/list requests, want 1", n)
+	}
+	if e.be.heldNow() != 0 {
+		t.Errorf("%d holds left, want 0", e.be.heldNow())
+	}
+}
+
 func TestKeeperStartedAfterCloseOnlyReleasesTheHold(t *testing.T) {
 	t.Parallel()
 	e := newKeeperEnv(t, initAll, nil)

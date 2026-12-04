@@ -3,10 +3,8 @@ package proxy
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"log/slog"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/JoeKarow/lazy-mcp-proxy/internal/backend"
@@ -14,12 +12,13 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 )
 
-// serverRoute is the router for one Server: its Sessions, its Backend and
-// the tables that map Backend ids, progress tokens and server-to-client
-// requests back to the Session that owns them (ADR 0003). Session ids and
-// client request ids never reach the Backend; every request goes out under
-// the Backend's own integer counter. The multiplexing itself (cancellation,
-// progress, server requests, replay) is in multiplex.go.
+// serverRoute is the router for one Server: its Sessions, its Backend, the
+// In flight ledger (ledger.go) and the replay state (replay.go). It is the
+// translation between them and the wire: it parses JSON-RPC, calls the ledger
+// and the replay state, and wires the ledger's outbox to the Sessions and to
+// Backend.Send. Session ids and client request ids never reach the Backend;
+// every request goes out under the Backend's own integer counter. The
+// notification-level multiplexing is in multiplex.go.
 type serverRoute struct {
 	p       *Proxy
 	srv     *config.Server
@@ -31,73 +30,11 @@ type serverRoute struct {
 
 	refreshes sync.WaitGroup // Refreshes started by a Backend Start
 
-	nextToken atomic.Int64 // progress tokens handed to the Backend
+	ledger *ledger      // what is In flight
+	replay *replayState // logging level and resource subscriptions, restored on Start
 
-	mu       sync.Mutex
+	mu       sync.Mutex // guards sessions only
 	sessions map[string]*session
-	inFlight map[int64]*inFlightCall // Backend request id -> originator
-	// waiting holds the requests still waiting for a Backend to be acquired,
-	// so a cancel that arrives before the send can stop them.
-	waiting  map[callKey]context.CancelFunc
-	tokens   map[string]*inFlightCall // remapped progress token -> originator
-	srvCalls map[callKey]*serverCall  // Backend requests to Sessions, by Session and id sent
-	srvByID  map[jsonrpc.ID]*serverCall
-	replay   *replayState // logging level and resource subscriptions, restored on Start
-}
-
-// callKey names a request of one Session by the id the client chose.
-type callKey struct {
-	sess *session
-	id   jsonrpc.ID
-}
-
-// inFlightCall is a request sent to the Backend and not yet answered. A
-// cancelled one stays In flight (its hold kept) until the Backend replies or
-// the cancel grace passes; its reply is then dropped.
-type inFlightCall struct {
-	sess     *session
-	clientID jsonrpc.ID
-	key      int64           // the Backend's id for it
-	release  func()          // the In flight hold, released when the call is answered
-	token    string          // the progress token the Backend sees, if the request had one
-	origTok  json.RawMessage // the token the client chose
-	// done runs exactly once when the call ends, before the answer reaches the
-	// Session: with the Backend's answer, or nil when none will be delivered
-	// (cancelled, abandoned, dropped after its grace). It records what a Reap
-	// loses (logging level, subscriptions).
-	done func(*jsonrpc.Response)
-	// internal, when set, is where the answer goes instead of a Session: the
-	// proxy's own requests (Refresh, replay).
-	internal chan<- *jsonrpc.Response
-
-	cancelled bool        // guarded by serverRoute.mu while in the table
-	grace     *time.Timer // runs the grace of a cancelled call
-}
-
-// answer delivers the Backend's response (or its loss) to whoever waits. The
-// call has left the table, so its fields are settled.
-func (c *inFlightCall) answer(resp *jsonrpc.Response) {
-	if c.internal != nil {
-		c.internal <- resp // buffered: never blocks
-		return
-	}
-	if c.grace != nil {
-		c.grace.Stop()
-	}
-	c.release()
-	if c.cancelled {
-		c.finish(nil)
-		return // the client gave up: a reply, however late, is dropped
-	}
-	c.finish(resp)
-	c.sess.reply(&jsonrpc.Response{ID: c.clientID, Result: resp.Result, Error: resp.Error})
-}
-
-// finish runs the call's done hook.
-func (c *inFlightCall) finish(resp *jsonrpc.Response) {
-	if c.done != nil {
-		c.done(resp)
-	}
 }
 
 func newServerRoute(p *Proxy, srv *config.Server) *serverRoute {
@@ -106,11 +43,6 @@ func newServerRoute(p *Proxy, srv *config.Server) *serverRoute {
 		srv:      srv,
 		log:      p.log.With("server", srv.Name),
 		sessions: map[string]*session{},
-		inFlight: map[int64]*inFlightCall{},
-		waiting:  map[callKey]context.CancelFunc{},
-		tokens:   map[string]*inFlightCall{},
-		srvCalls: map[callKey]*serverCall{},
-		srvByID:  map[jsonrpc.ID]*serverCall{},
 		replay:   newReplayState(),
 	}
 	rt.ctx, rt.cancel = context.WithCancel(context.Background())
@@ -128,73 +60,47 @@ func newServerRoute(p *Proxy, srv *config.Server) *serverRoute {
 		BackoffBase: p.timing.BackoffBase,
 		BackoffMax:  p.timing.BackoffMax,
 	})
+	rt.ledger = newLedger(ledgerConfig{
+		Server:               srv.Name,
+		Backend:              rt.backend,
+		Out:                  routeOutbox{rt},
+		CancelGrace:          p.timing.CancelGrace,
+		ServerRequestTimeout: p.timing.ServerRequestTimeout,
+		Log:                  rt.log,
+	})
 	return rt
 }
 
-// acquire is the one place the router obtains a Backend for a request,
-// starting it if need be. The hold it returns keeps the item In flight (ADR
-// 0006): the caller releases it when the Backend has answered. Concurrent
-// callers share one Start and a failed Start's backoff gate (ADR 0004), both
-// inside the Backend.
+// routeOutbox is the ledger's outbox: Backend.Send (logged) and the Sessions'
+// connections.
+type routeOutbox struct{ rt *serverRoute }
+
+func (o routeOutbox) SendBackend(ctx context.Context, sid string, msg jsonrpc.Message) error {
+	return o.rt.sendBackend(ctx, sid, msg)
+}
+
+func (o routeOutbox) WriteSession(s ledgerSession, msg jsonrpc.Message) error {
+	return s.(*session).write(msg)
+}
+
+// acquire is the one place the router obtains a Backend outside the ledger,
+// starting it if need be, for a cache wait. The hold it returns keeps the
+// Backend up (ADR 0006); the caller releases it. Concurrent callers share one
+// Start and a failed Start's backoff gate (ADR 0004), both inside the Backend.
 func (rt *serverRoute) acquire(ctx context.Context) (release func(), err error) {
 	return rt.backend.Acquire(ctx)
 }
 
-// forward sends a Session's request to the Backend under a fresh id and
-// arranges for the answer to find its way back. It runs off the Session's
-// read loop because it may wait for a Start. done, if set, runs once when the
-// request ends however it ends (see inFlightCall.done).
+// forward sends a Session's request to the Backend through the ledger. It runs
+// off the Session's read loop because it may wait for a Start. done, if set,
+// runs once when the request ends however it ends (see ledger.Forward).
 func (rt *serverRoute) forward(s *session, req *jsonrpc.Request, done func(*jsonrpc.Response)) {
-	// A cancel may arrive while the Start is still under way: it finds this
-	// request in waiting and ends ctx, and the request is then never sent.
-	ctx, cancel := context.WithCancel(s.ctx)
-	defer cancel()
-	wait := callKey{s, req.ID}
-	rt.mu.Lock()
-	rt.waiting[wait] = cancel
-	rt.mu.Unlock()
+	rt.ledger.Forward(s.ctx, s, req, done)
+}
 
-	release, err := rt.acquire(ctx)
-	id := rt.backend.NextID()
-	params, token, origTok := rt.remapToken(req.Params)
-	call := &inFlightCall{
-		sess: s, clientID: req.ID, key: id.Raw().(int64), release: release,
-		token: token, origTok: origTok, done: done,
-	}
-
-	rt.mu.Lock()
-	delete(rt.waiting, wait)
-	abandoned := ctx.Err() != nil // cancelled, or its Session ended
-	if err == nil && !abandoned {
-		rt.inFlight[call.key] = call
-		if token != "" {
-			rt.tokens[token] = call
-		}
-	}
-	rt.mu.Unlock()
-	switch {
-	case abandoned:
-		if err == nil {
-			release()
-		}
-		call.finish(nil)
-		return
-	case err != nil:
-		resp := &jsonrpc.Response{ID: req.ID, Error: rt.rpcError(err)}
-		call.finish(resp)
-		s.reply(resp)
-		return
-	}
-
-	err = rt.sendBackend(s.ctx, s.id, &jsonrpc.Request{ID: id, Method: req.Method, Params: params})
-	if err != nil {
-		if rt.take(call.key) != nil {
-			release()
-			resp := &jsonrpc.Response{ID: req.ID, Error: rt.rpcError(err)}
-			call.finish(resp)
-			s.reply(resp)
-		}
-	}
+// request is a request of the proxy's own to the running Backend.
+func (rt *serverRoute) request(ctx context.Context, method string, params json.RawMessage) (*jsonrpc.Response, error) {
+	return rt.ledger.Request(ctx, method, params)
 }
 
 // logWire logs one JSON-RPC message in full at DEBUG (issue #10): dir is
@@ -224,53 +130,16 @@ func (rt *serverRoute) sendBackend(ctx context.Context, sid string, msg jsonrpc.
 	return rt.backend.Send(ctx, msg)
 }
 
-// take removes an In flight call from the table (and its progress token), or
-// returns nil when something else already did.
-func (rt *serverRoute) take(key int64) *inFlightCall {
-	rt.mu.Lock()
-	defer rt.mu.Unlock()
-	return rt.takeLocked(key)
-}
-
-func (rt *serverRoute) takeLocked(key int64) *inFlightCall {
-	call, ok := rt.inFlight[key]
-	if !ok {
-		return nil
-	}
-	delete(rt.inFlight, key)
-	if call.token != "" {
-		delete(rt.tokens, call.token)
-	}
-	return call
-}
-
 // fromBackend routes one message the Backend sent.
 func (rt *serverRoute) fromBackend(msg jsonrpc.Message) {
 	switch m := msg.(type) {
 	case *jsonrpc.Response:
-		key, ok := m.ID.Raw().(int64)
-		if !ok {
-			rt.logWire("backend->proxy", "", m)
-			return
-		}
-		call := rt.take(key)
-		sid := ""
-		if call != nil && call.sess != nil {
-			sid = call.sess.id
-		}
-		rt.logWire("backend->proxy", sid, m)
-		if call == nil {
-			rt.log.Debug("response for an unknown request id", "id", key) // a dropped late reply, usually
-			return
-		}
-		call.answer(m)
-		if call.sess != nil {
-			rt.settle(call.sess)
-		}
+		rt.logWire("backend->proxy", rt.ledger.sessionOf(m.ID), m)
+		rt.ledger.Response(m)
 	case *jsonrpc.Request:
 		rt.logWire("backend->proxy", "", m)
 		if m.IsCall() {
-			go rt.serverRequest(m) // it writes to a Session: not on the read loop
+			go rt.ledger.ServerRequest(m) // it writes to a Session: not on the read loop
 			return
 		}
 		rt.backendNotification(m)
@@ -279,31 +148,16 @@ func (rt *serverRoute) fromBackend(msg jsonrpc.Message) {
 
 // backendExited errors every request that was waiting on the dead Backend.
 // Its requests to Sessions are cancelled toward them.
-func (rt *serverRoute) backendExited(error) {
-	rt.mu.Lock()
-	calls := rt.inFlight
-	rt.inFlight = map[int64]*inFlightCall{}
-	rt.tokens = map[string]*inFlightCall{}
-	srvCalls := rt.dropServerCallsLocked(func(*serverCall) bool { return true })
-	rt.mu.Unlock()
-	for _, call := range calls {
-		call.answer(&jsonrpc.Response{
-			Error: rt.rpcErr(jsonrpc.CodeInternalError, "backend exited"),
-		})
-	}
-	for _, c := range srvCalls {
-		rt.finishServerCall(c, nil, true)
-	}
-}
+func (rt *serverRoute) backendExited(error) { rt.ledger.BackendExited() }
 
 // rpcError maps an error from the Backend layer to a JSON-RPC error that
 // names the Server (a StartError already does).
 func (rt *serverRoute) rpcError(err error) *jsonrpc.Error {
-	var se *backend.StartError
-	if errors.As(err, &se) {
-		return &jsonrpc.Error{Code: int64(se.Code), Message: se.Error()}
-	}
-	return rt.rpcErr(jsonrpc.CodeInternalError, err.Error())
+	return backendRPCError(rt.srv.Name, err)
+}
+
+func (rt *serverRoute) rpcErr(code int64, msg string) *jsonrpc.Error {
+	return rpcErrorFor(rt.srv.Name, code, msg)
 }
 
 func (rt *serverRoute) session(id string) *session {

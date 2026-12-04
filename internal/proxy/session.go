@@ -39,7 +39,6 @@ type session struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 
-	srvID atomic.Int64 // ids of the Backend's requests to this Session
 	// Client capabilities a Backend request may need, from its initialize.
 	roots, elicitation atomic.Bool
 
@@ -268,11 +267,8 @@ func (s *session) close() {
 	s.route.log.Info("session closed", "session", s.id)
 }
 
-// nextServerID is the id for the Backend's next request to this Session.
-func (s *session) nextServerID() jsonrpc.ID {
-	id, _ := jsonrpc.MakeID(float64(s.srvID.Add(1)))
-	return id
-}
+// ID makes a Session a ledgerSession.
+func (s *session) ID() string { return s.id }
 
 // can reports whether the client advertised a capability in its initialize.
 func (s *session) can(capability string) bool {
@@ -317,7 +313,7 @@ func (s *session) readLoop() {
 		}
 		s.route.logWire("client->proxy", s.id, msg)
 		if resp, ok := msg.(*jsonrpc.Response); ok { // an answer to a Backend request
-			s.route.clientResponse(s, resp)
+			s.route.ledger.ClientResponse(s, resp)
 			continue
 		}
 		req, ok := msg.(*jsonrpc.Request)

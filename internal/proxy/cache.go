@@ -401,30 +401,3 @@ func (rt *serverRoute) fetchList(ctx context.Context, method string, now time.Ti
 	}
 	return cache.List{Result: resp.Result, At: now}, nil
 }
-
-// request is a request of the proxy's own to the running Backend, answered
-// through the same id remap as a Session's. It takes no hold.
-func (rt *serverRoute) request(ctx context.Context, method string, params json.RawMessage) (*jsonrpc.Response, error) {
-	id := rt.backend.NextID()
-	key := id.Raw().(int64)
-	ch := make(chan *jsonrpc.Response, 1)
-	rt.mu.Lock()
-	rt.inFlight[key] = &inFlightCall{key: key, internal: ch}
-	rt.mu.Unlock()
-	forget := func() {
-		rt.mu.Lock()
-		delete(rt.inFlight, key)
-		rt.mu.Unlock()
-	}
-	if err := rt.sendBackend(ctx, "", &jsonrpc.Request{ID: id, Method: method, Params: params}); err != nil {
-		forget()
-		return nil, err
-	}
-	select {
-	case resp := <-ch:
-		return resp, nil
-	case <-ctx.Done():
-		forget()
-		return nil, ctx.Err()
-	}
-}

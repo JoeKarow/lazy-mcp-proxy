@@ -292,6 +292,7 @@ func (rt *serverRoute) graceEnded(c *inFlightCall) {
 	rt.mu.Unlock()
 	rt.log.Debug("cancelled request released after its grace", "id", c.key)
 	c.release()
+	c.finish(nil)
 }
 
 // sendCancel tells the Backend to cancel a call, under the Backend's id.
@@ -340,25 +341,12 @@ func (rt *serverRoute) sessionEnded(s *session) {
 			cancelled = append(cancelled, c)
 		}
 	}
-	var unsub []string
-	for uri, holders := range rt.subs {
-		if _, ok := holders[s]; !ok {
-			continue
-		}
-		delete(holders, s)
-		if len(holders) == 0 {
-			delete(rt.subs, uri)
-			unsub = append(unsub, uri)
-		}
-	}
 	rt.mu.Unlock()
 	for _, c := range cancelled {
 		rt.sendCancel(c, "session ended")
 	}
 	rt.settle(s)
-	for _, uri := range unsub {
-		go rt.unsubscribeBackend(uri)
-	}
+	rt.dropSubscriptions(s.id)
 }
 
 // --- Progress ---------------------------------------------------------------
@@ -435,14 +423,10 @@ func (rt *serverRoute) backendNotification(m *jsonrpc.Request) {
 			URI string `json:"uri"`
 		}
 		_ = json.Unmarshal(m.Params, &p)
-		rt.mu.Lock()
-		var to []*session
-		for s := range rt.subs[p.URI] {
-			to = append(to, s)
-		}
-		rt.mu.Unlock()
-		for _, s := range to {
-			s.notify(m.Method, m.Params)
+		for _, sid := range rt.replay.holders(p.URI) {
+			if s := rt.session(sid); s != nil {
+				s.notify(m.Method, m.Params)
+			}
 		}
 	case strings.HasSuffix(m.Method, "/list_changed"):
 		// Never forwarded as is: the proxy refetches the list, and the Sessions
@@ -491,29 +475,20 @@ func (rt *serverRoute) clientNotification(s *session, m *jsonrpc.Request) {
 
 // --- Logging level and subscriptions: recorded, replayed ----------------------
 
-// recordOnSuccess returns what to run when the Backend answers req without
-// error, for the requests whose effect a Reap loses; nil for the rest.
-func (rt *serverRoute) recordOnSuccess(s *session, req *jsonrpc.Request) func(*jsonrpc.Response) {
-	switch req.Method {
-	case methodSetLevel:
-		params := append(json.RawMessage(nil), req.Params...)
-		return func(resp *jsonrpc.Response) {
-			if resp.Error != nil {
-				return
-			}
-			rt.mu.Lock()
-			rt.level = params // the level is Backend-global: last writer wins
-			rt.mu.Unlock()
-		}
-	case methodSubscribe:
-		uri := uriOf(req.Params)
-		return func(resp *jsonrpc.Response) {
-			if resp.Error == nil {
-				rt.addSubscriber(s, uri)
-			}
-		}
+// forwardRecording forwards a request whose effect a Reap loses and records
+// that effect in the replay state once the Backend answers without error.
+// Plain requests are forwarded as they are.
+func (rt *serverRoute) forwardRecording(s *session, req *jsonrpc.Request) {
+	if req.Method != methodSetLevel {
+		rt.forward(s, req, nil)
+		return
 	}
-	return nil
+	params := append(json.RawMessage(nil), req.Params...)
+	rt.forward(s, req, func(resp *jsonrpc.Response) {
+		if resp != nil && resp.Error == nil {
+			rt.replay.setLevel(params)
+		}
+	})
 }
 
 func uriOf(params json.RawMessage) string {
@@ -524,47 +499,67 @@ func uriOf(params json.RawMessage) string {
 	return p.URI
 }
 
-func (rt *serverRoute) addSubscriber(s *session, uri string) {
-	rt.mu.Lock()
-	defer rt.mu.Unlock()
-	if rt.sessions[s.id] != s { // ended meanwhile
-		return
-	}
-	if rt.subs[uri] == nil {
-		rt.subs[uri] = map[*session]struct{}{}
-	}
-	rt.subs[uri][s] = struct{}{}
-}
-
 // subscribe handles resources/subscribe. The Backend is subscribed once per
-// URI: a URI some Session already holds needs no request to it.
+// URI: the first Session forwards, one that arrives while that is pending
+// waits for its answer and shares it, and one that arrives after needs no
+// request to the Backend.
 func (rt *serverRoute) subscribe(s *session, req *jsonrpc.Request) {
 	uri := uriOf(req.Params)
-	rt.mu.Lock()
-	held := len(rt.subs[uri]) > 0
-	rt.mu.Unlock()
-	if !held || uri == "" {
-		rt.forward(s, req)
+	if uri == "" {
+		rt.forward(s, req, nil)
 		return
 	}
-	rt.addSubscriber(s, uri)
-	s.reply(&jsonrpc.Response{ID: req.ID, Result: json.RawMessage(`{}`)})
+	action, pending := rt.replay.subscribe(s.id, uri)
+	if rt.session(s.id) != s { // ended before it registered: sessionEnded may have missed it
+		rt.dropSubscriptions(s.id)
+	}
+	switch action {
+	case subForward:
+		rt.forward(s, req, func(resp *jsonrpc.Response) {
+			rerr := errSubscribeLost(rt.srv.Name)
+			if resp != nil {
+				rerr = resp.Error
+			}
+			if rt.replay.resolve(uri, rerr) {
+				go rt.unsubscribeBackend(uri) // every Session that wanted it has left
+			}
+		})
+	case subWait:
+		select {
+		case <-pending.done:
+		case <-s.ctx.Done():
+			return
+		}
+		s.reply(&jsonrpc.Response{ID: req.ID, Result: subscribeResult(pending.rerr), Error: pending.rerr})
+	default:
+		s.reply(&jsonrpc.Response{ID: req.ID, Result: json.RawMessage(`{}`)})
+	}
+}
+
+// subscribeResult is the result that goes with a subscribe outcome: {} unless
+// it failed.
+func subscribeResult(rerr error) json.RawMessage {
+	if rerr != nil {
+		return nil
+	}
+	return json.RawMessage(`{}`)
 }
 
 // unsubscribe handles resources/unsubscribe: the Backend hears of it only
 // when no other Session holds the URI, and only if it is running.
 func (rt *serverRoute) unsubscribe(s *session, req *jsonrpc.Request) {
 	uri := uriOf(req.Params)
-	rt.mu.Lock()
-	_, was := rt.subs[uri][s]
-	delete(rt.subs[uri], s)
-	last := was && len(rt.subs[uri]) == 0
-	if last {
-		delete(rt.subs, uri)
-	}
-	rt.mu.Unlock()
+	last := rt.replay.unsubscribe(s.id, uri)
 	s.reply(&jsonrpc.Response{ID: req.ID, Result: json.RawMessage(`{}`)})
 	if last {
+		go rt.unsubscribeBackend(uri)
+	}
+}
+
+// dropSubscriptions removes an ended Session from the replay state and
+// unsubscribes the URIs no one else holds.
+func (rt *serverRoute) dropSubscriptions(sid string) {
+	for _, uri := range rt.replay.removeSession(sid) {
 		go rt.unsubscribeBackend(uri)
 	}
 }
@@ -584,14 +579,8 @@ func (rt *serverRoute) unsubscribeBackend(uri string) {
 // Reap or a crash: the logging level and the subscriptions. It runs after the
 // replayed initialize, from the Start's own goroutine, and takes no hold:
 // subscriptions never keep a Backend awake.
-func (rt *serverRoute) replay(ctx context.Context) {
-	rt.mu.Lock()
-	level := rt.level
-	uris := make([]string, 0, len(rt.subs))
-	for uri := range rt.subs {
-		uris = append(uris, uri)
-	}
-	rt.mu.Unlock()
+func (rt *serverRoute) replayAfterStart(ctx context.Context) {
+	level, uris := rt.replay.snapshot()
 	if level != nil {
 		rt.replayOne(ctx, methodSetLevel, level)
 	}

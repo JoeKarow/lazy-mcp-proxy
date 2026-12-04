@@ -42,8 +42,7 @@ type serverRoute struct {
 	tokens   map[string]*inFlightCall // remapped progress token -> originator
 	srvCalls map[callKey]*serverCall  // Backend requests to Sessions, by Session and id sent
 	srvByID  map[jsonrpc.ID]*serverCall
-	level    json.RawMessage // the last logging/setLevel params, replayed on Start
-	subs     map[string]map[*session]struct{}
+	replay   *replayState // logging level and resource subscriptions, restored on Start
 }
 
 // callKey names a request of one Session by the id the client chose.
@@ -62,9 +61,11 @@ type inFlightCall struct {
 	release  func()          // the In flight hold, released when the call is answered
 	token    string          // the progress token the Backend sees, if the request had one
 	origTok  json.RawMessage // the token the client chose
-	// after runs on the Backend's answer before it reaches the Session (state
-	// recorded for replay: logging level, subscriptions).
-	after func(*jsonrpc.Response)
+	// done runs exactly once when the call ends, before the answer reaches the
+	// Session: with the Backend's answer, or nil when none will be delivered
+	// (cancelled, abandoned, dropped after its grace). It records what a Reap
+	// loses (logging level, subscriptions).
+	done func(*jsonrpc.Response)
 	// internal, when set, is where the answer goes instead of a Session: the
 	// proxy's own requests (Refresh, replay).
 	internal chan<- *jsonrpc.Response
@@ -85,12 +86,18 @@ func (c *inFlightCall) answer(resp *jsonrpc.Response) {
 	}
 	c.release()
 	if c.cancelled {
+		c.finish(nil)
 		return // the client gave up: a reply, however late, is dropped
 	}
-	if c.after != nil {
-		c.after(resp)
-	}
+	c.finish(resp)
 	c.sess.reply(&jsonrpc.Response{ID: c.clientID, Result: resp.Result, Error: resp.Error})
+}
+
+// finish runs the call's done hook.
+func (c *inFlightCall) finish(resp *jsonrpc.Response) {
+	if c.done != nil {
+		c.done(resp)
+	}
 }
 
 func newServerRoute(p *Proxy, srv *config.Server) *serverRoute {
@@ -104,7 +111,7 @@ func newServerRoute(p *Proxy, srv *config.Server) *serverRoute {
 		tokens:   map[string]*inFlightCall{},
 		srvCalls: map[callKey]*serverCall{},
 		srvByID:  map[jsonrpc.ID]*serverCall{},
-		subs:     map[string]map[*session]struct{}{},
+		replay:   newReplayState(),
 	}
 	rt.ctx, rt.cancel = context.WithCancel(context.Background())
 	rt.initCache()
@@ -135,8 +142,9 @@ func (rt *serverRoute) acquire(ctx context.Context) (release func(), err error) 
 
 // forward sends a Session's request to the Backend under a fresh id and
 // arranges for the answer to find its way back. It runs off the Session's
-// read loop because it may wait for a Start.
-func (rt *serverRoute) forward(s *session, req *jsonrpc.Request) {
+// read loop because it may wait for a Start. done, if set, runs once when the
+// request ends however it ends (see inFlightCall.done).
+func (rt *serverRoute) forward(s *session, req *jsonrpc.Request, done func(*jsonrpc.Response)) {
 	// A cancel may arrive while the Start is still under way: it finds this
 	// request in waiting and ends ctx, and the request is then never sent.
 	ctx, cancel := context.WithCancel(s.ctx)
@@ -151,7 +159,7 @@ func (rt *serverRoute) forward(s *session, req *jsonrpc.Request) {
 	params, token, origTok := rt.remapToken(req.Params)
 	call := &inFlightCall{
 		sess: s, clientID: req.ID, key: id.Raw().(int64), release: release,
-		token: token, origTok: origTok, after: rt.recordOnSuccess(s, req),
+		token: token, origTok: origTok, done: done,
 	}
 
 	rt.mu.Lock()
@@ -169,9 +177,12 @@ func (rt *serverRoute) forward(s *session, req *jsonrpc.Request) {
 		if err == nil {
 			release()
 		}
+		call.finish(nil)
 		return
 	case err != nil:
-		s.reply(&jsonrpc.Response{ID: req.ID, Error: rt.rpcError(err)})
+		resp := &jsonrpc.Response{ID: req.ID, Error: rt.rpcError(err)}
+		call.finish(resp)
+		s.reply(resp)
 		return
 	}
 
@@ -179,7 +190,9 @@ func (rt *serverRoute) forward(s *session, req *jsonrpc.Request) {
 	if err != nil {
 		if rt.take(call.key) != nil {
 			release()
-			s.reply(&jsonrpc.Response{ID: req.ID, Error: rt.rpcError(err)})
+			resp := &jsonrpc.Response{ID: req.ID, Error: rt.rpcError(err)}
+			call.finish(resp)
+			s.reply(resp)
 		}
 	}
 }

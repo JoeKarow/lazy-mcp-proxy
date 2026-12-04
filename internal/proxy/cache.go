@@ -207,7 +207,7 @@ func (rt *serverRoute) backendStarted(initResult json.RawMessage, release func()
 	// Replay is part of the Start (ADR 0004): the state the last process lost
 	// reaches the Backend before any caller can send it a request.
 	ctx, cancel := context.WithTimeout(rt.ctx, rt.srv.StartTimeout)
-	rt.replay(ctx)
+	rt.replayAfterStart(ctx)
 	rt.refreshes.Add(1) // close waits, so no write lands after shutdown
 	go func() {
 		defer rt.refreshes.Done()

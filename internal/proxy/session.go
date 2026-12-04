@@ -341,7 +341,7 @@ func (s *session) readLoop() {
 		case req.Method == methodUnsubscribe:
 			go s.route.unsubscribe(s, req)
 		default:
-			go s.route.forward(s, req)
+			go s.route.forwardRecording(s, req)
 		}
 	}
 }
@@ -361,7 +361,7 @@ func (rt *serverRoute) answerList(s *session, req *jsonrpc.Request) {
 	result, rerr, forward := rt.cachedAnswer(s.ctx, req.Method)
 	switch {
 	case forward:
-		rt.forward(s, req)
+		rt.forward(s, req, nil)
 	case rerr != nil:
 		s.reply(&jsonrpc.Response{ID: req.ID, Error: rerr})
 	default:

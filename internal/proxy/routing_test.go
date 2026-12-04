@@ -123,26 +123,6 @@ func TestElicitationReachesTheOnlyInFlightSession(t *testing.T) {
 	}
 }
 
-func TestServerRequestWithTwoSessionsInFlightIsMethodNotFound(t *testing.T) {
-	t.Parallel()
-	h := startProxy(t, map[string]fakeSpec{"s": {}})
-	gate := newElicitGate()
-	a := h.ConnectWith("s", gate.client(), false)
-	b := h.ConnectWith("s", withRoots(testClient(nil), "file:///b"), false)
-	h.waitStreams(2)
-
-	first := callAsync(context.Background(), a, toolCall("ask_elicit", nil))
-	waitClosed(t, gate.entered, "A's elicitation") // A is In flight and was the only one
-	got := callText(t, b, "ask_roots", nil)        // now two Sessions are
-	if !strings.HasPrefix(got, "error -32601") {
-		t.Fatalf("ask_roots with two Sessions In flight = %q, want -32601", got)
-	}
-	close(gate.release)
-	if o := waitOutcome(t, first); o.err != nil || o.text != "decline" {
-		t.Fatalf("A's ask_elicit = %+v", o)
-	}
-}
-
 func TestServerRequestToASessionWithoutAStreamFailsFast(t *testing.T) {
 	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"s": {}})
@@ -192,21 +172,6 @@ func TestBackendCancelOfItsRequestReachesTheSession(t *testing.T) {
 		t.Fatalf("ask_elicit = %q, want the fake's own timeout", got)
 	}
 	waitClosed(t, gate.cancelled, "the Backend's cancel to reach the client")
-}
-
-func TestEndingASessionReleasesItsInFlightServerRequest(t *testing.T) {
-	t.Parallel()
-	h := startProxy(t, map[string]fakeSpec{"s": {Idle: reapIdle}})
-	gate := newElicitGate()
-	cs := h.ConnectWith("s", gate.client(), false)
-	h.waitStreams(1)
-	t.Cleanup(func() { close(gate.release) }) // runs before the client's Close, which waits for the handler
-	_ = callAsync(context.Background(), cs, toolCall("ask_elicit", nil))
-	waitClosed(t, gate.entered, "the elicitation")
-	start := waitStarts(t, h, "s", 1)[0]
-	endSession(t, h, "s", cs)
-	// Nothing may hold the Backend for the 10 minute cap: it is Reaped soon.
-	waitGone(t, start.Pgid, 10*time.Second)
 }
 
 func TestProgressGoesToTheSessionThatOwnsTheToken(t *testing.T) {
@@ -280,29 +245,6 @@ func TestClientCancelIsForwardedAndAnEarlyReplyReleasesTheBackend(t *testing.T) 
 	waitGone(t, start.Pgid, 10*time.Second)
 }
 
-func TestCancelledRequestKeepsTheBackendForTheGraceThenReleasesIt(t *testing.T) {
-	t.Parallel()
-	const grace = 1000 * time.Millisecond
-	h := startProxy(t, map[string]fakeSpec{"s": {Idle: reapIdle}}, withCancelGrace(grace))
-	cs := h.Connect("s")
-	ctx, cancel := context.WithCancel(context.Background())
-	call := callAsync(ctx, cs, toolCall("sleep_deaf", map[string]any{"ms": 60000}))
-	start := waitStarts(t, h, "s", 1)[0]
-	h.waitRecords("s", "running", 1) // the call is In flight
-	cancelled := time.Now()
-	cancel()
-	<-call
-	time.Sleep(650 * time.Millisecond) // over 2x the idle time, inside the grace
-	if !alive(start.Pid) {
-		t.Fatal("the Backend was Reaped while a cancelled request was inside its grace")
-	}
-	waitGone(t, start.Pgid, 10*time.Second)
-	if d := time.Since(cancelled); d < grace {
-		t.Fatalf("the Backend went %v after the cancel, before the %v grace", d, grace)
-	}
-	wantStarts(t, h, "s", 1)
-}
-
 // endSession ends a client's Session with a DELETE, without the client's own
 // Close, which waits for the calls it still has In flight.
 func endSession(t *testing.T, h *harness, name string, cs *mcp.ClientSession) {
@@ -320,27 +262,9 @@ func abandonOnCleanup(t *testing.T) context.Context {
 	return ctx
 }
 
-func TestEndingASessionCancelsItsRequestsLikeAClientCancel(t *testing.T) {
-	t.Parallel()
-	const grace = 1000 * time.Millisecond
-	h := startProxy(t, map[string]fakeSpec{"s": {Idle: reapIdle}}, withCancelGrace(grace))
-	cs := h.Connect("s")
-	ctx := abandonOnCleanup(t)
-	_ = callAsync(ctx, cs, toolCall("sleep_deaf", map[string]any{"ms": 60000}))
-	start := waitStarts(t, h, "s", 1)[0]
-	h.waitRecords("s", "running", 1)
-	ended := time.Now()
-	endSession(t, h, "s", cs)
-	time.Sleep(650 * time.Millisecond)
-	if !alive(start.Pid) {
-		t.Fatal("the Backend was Reaped while the ended Session's request was inside its grace")
-	}
-	waitGone(t, start.Pgid, 10*time.Second)
-	if d := time.Since(ended); d < grace {
-		t.Fatalf("the Backend went %v after the Session ended, before the %v grace", d, grace)
-	}
-}
-
+// Ending a Session cancels its requests on the wire like a client cancel does.
+// The grace and the Session's server requests ending are the ledger's
+// (ledger_test.go).
 func TestEndingASessionForwardsTheCancelToTheBackend(t *testing.T) {
 	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"s": {Idle: reapIdle}}, withCancelGrace(time.Minute))

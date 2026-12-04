@@ -109,7 +109,7 @@ func (rt *serverRoute) postWithoutSession(w http.ResponseWriter, r *http.Request
 	}
 	// initialize is answered from the Cache entry; only a cold or expired one
 	// starts a Backend, and a failed cold Start is the client's initialize error.
-	result, rerr, _ := rt.cachedAnswer(r.Context(), methodInitialize)
+	result, rerr, _ := rt.cache.Answer(r.Context(), methodInitialize)
 	if rerr != nil {
 		writeSSEError(w, req.ID.Raw(), rerr)
 		return
@@ -354,7 +354,7 @@ func hasCursor(params json.RawMessage) bool {
 // answerList answers a first-page list request from the Cache entry, or hands
 // it to the Backend when the entry cannot.
 func (rt *serverRoute) answerList(s *session, req *jsonrpc.Request) {
-	result, rerr, forward := rt.cachedAnswer(s.ctx, req.Method)
+	result, rerr, forward := rt.cache.Answer(s.ctx, req.Method)
 	switch {
 	case forward:
 		rt.ledger.Forward(s.ctx, s, req, nil)

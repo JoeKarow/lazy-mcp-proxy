@@ -75,7 +75,7 @@ func (rt *serverRoute) backendNotification(m *jsonrpc.Request) {
 		// Never forwarded as is: the proxy refetches the list, and the Sessions
 		// hear of it only if the cache really changed (cache.go).
 		if method, ok := listMethodOf(m.Method); ok {
-			rt.backendListChanged(method)
+			rt.cache.ListChanged(method)
 		}
 	default: // logging/message and anything unknown
 		rt.broadcast(m.Method, m.Params)

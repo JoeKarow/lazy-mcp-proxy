@@ -3,19 +3,19 @@ package proxy
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/JoeKarow/lazy-mcp-proxy/internal/backend"
 	"github.com/JoeKarow/lazy-mcp-proxy/internal/cache"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 )
 
-// The router's use of the Cache entry (Disk cache design, issue #7, amended by
-// #12): initialize and the lists are answered from it with no Backend, an
-// expired or missing part waits for a Refresh, and every Backend Start
-// Refreshes. Cache answers take no Backend hold and are not activity.
+// The cacheKeeper owns a Server's Cache entry (Disk cache design, issue #7,
+// amended by #12): initialize and the lists are answered from it with no
+// Backend, an expired or missing part waits for a Refresh, and every Backend
+// Start Refreshes. Cache answers take no Backend hold and are not activity.
 
 const methodInitialize = "initialize"
 
@@ -30,65 +30,99 @@ var cachedLists = []struct{ method, capability string }{
 
 func isCachedList(method string) bool { return capabilityOf(method) != "" }
 
-// routeCache is a Server's Cache entry in memory, mirrored to disk by Refresh.
-type routeCache struct {
-	store *cache.Store // nil: no disk, memory only
-	key   string
+// cacheBackend is what the keeper needs of a Backend.
+type cacheBackend interface {
+	// Acquire starts the Backend if need be (concurrent callers share one
+	// Start, ADR 0004, 0006) and takes a hold on it. A Start has called
+	// Started by the time Acquire returns.
+	Acquire(ctx context.Context) (release func(), err error)
+	// Request sends a request to the running Backend and waits for its answer.
+	Request(ctx context.Context, method string, params json.RawMessage) (*jsonrpc.Response, error)
+}
+
+type cacheKeeperConfig struct {
+	be           cacheBackend
+	announce     func(method string) // tells every Session a list changed
+	now          func() time.Time
+	store        *cache.Store // nil: no disk, memory only
+	key          string
+	server       string // for errors
+	maxAge       time.Duration
+	startTimeout time.Duration
+	log          *slog.Logger
+	ctx          context.Context // parent of the keeper's own; the keeper stops with it or with Close
+}
+
+// cacheKeeper is a Server's Cache entry in memory, mirrored to disk by
+// Refresh. It decides when the entry answers, when it Refreshes and which
+// changes the Sessions hear about.
+type cacheKeeper struct {
+	cacheKeeperConfig
+	cancel context.CancelFunc
+	wg     sync.WaitGroup // Refreshes and relists still running
 
 	// writeMu serialises whoever replaces the entry (a Refresh, or the refetch
 	// of one list after a Backend list_changed), so none loses the other's update.
 	writeMu sync.Mutex
 
 	mu         sync.Mutex
-	entry      *cache.Entry  // replaced whole, never changed in place
-	refreshing chan struct{} // closed when the running Refresh ends; nil if none
+	entry      *cache.Entry    // replaced whole, never changed in place
+	initResult json.RawMessage // the last Start's initialize result
+	refreshing chan struct{}   // closed when the running Refresh ends; nil if none
 	// relisting and relistAgain coalesce Backend list_changed bursts, by list method.
 	relisting   map[string]bool
 	relistAgain map[string]bool
 }
 
-func (c *routeCache) current() *cache.Entry {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.entry
+// newCacheKeeper makes the keeper and loads the Server's entry from disk, if
+// there is one.
+func newCacheKeeper(cfg cacheKeeperConfig) *cacheKeeper {
+	k := &cacheKeeper{cacheKeeperConfig: cfg, relisting: map[string]bool{}, relistAgain: map[string]bool{}}
+	k.ctx, k.cancel = context.WithCancel(cfg.ctx)
+	if k.store != nil {
+		k.entry = k.store.Load(k.key, k.server)
+	}
+	return k
+}
+
+// Close stops the keeper and waits for the Refreshes and relists still
+// running, so no write lands after it returns.
+func (k *cacheKeeper) Close() {
+	k.cancel()
+	k.wg.Wait()
+}
+
+func (k *cacheKeeper) current() *cache.Entry {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.entry
 }
 
 // end finishes the Refresh that owns ch.
-func (c *routeCache) end(ch chan struct{}) {
-	c.mu.Lock()
-	if c.refreshing == ch {
-		c.refreshing = nil
+func (k *cacheKeeper) end(ch chan struct{}) {
+	k.mu.Lock()
+	if k.refreshing == ch {
+		k.refreshing = nil
 	}
-	c.mu.Unlock()
+	k.mu.Unlock()
 	close(ch)
 }
 
-// initCache loads the Server's entry from disk, if there is one.
-func (rt *serverRoute) initCache() {
-	rt.cache.relisting, rt.cache.relistAgain = map[string]bool{}, map[string]bool{}
-	rt.cache.store = rt.p.cacheStore
-	if rt.cache.store == nil {
-		return
-	}
-	rt.cache.key = rt.cache.store.Key(rt.srv, backend.ProtocolVersion)
-	rt.cache.entry = rt.cache.store.Load(rt.cache.key, rt.srv.Name)
+func (k *cacheKeeper) expired(at time.Time) bool {
+	return k.now().Sub(at) > k.maxAge
 }
 
-func (rt *serverRoute) expired(at time.Time) bool {
-	return rt.p.now().Sub(at) > rt.srv.CacheMaxAge
+func (k *cacheKeeper) initializeStale(e *cache.Entry) bool {
+	return e == nil || k.expired(e.InitializedAt)
 }
 
-func (rt *serverRoute) initializeStale(e *cache.Entry) bool {
-	return e == nil || rt.expired(e.InitializedAt)
-}
-
-func (rt *serverRoute) listStale(method string) func(*cache.Entry) bool {
+func (k *cacheKeeper) listStale(method string) func(*cache.Entry) bool {
 	return func(e *cache.Entry) bool {
-		if rt.initializeStale(e) {
+		if k.initializeStale(e) {
 			return true
 		}
 		l, ok := e.Lists[method]
-		return !ok || (!l.Uncacheable && rt.expired(l.At))
+		return !ok || (!l.Uncacheable && k.expired(l.At))
 	}
 }
 
@@ -121,41 +155,40 @@ func (c capabilities) listChanged(name string) bool {
 	return json.Unmarshal(c[name], &got) == nil && got.ListChanged
 }
 
-// cachedAnswer answers method ("initialize" or a list) for a client. A part
-// that is missing or older than cacheMaxAge waits for a Refresh first (a
-// shared Start + Refresh, or just a Refresh when the Backend runs); the stale
-// value is served only if that Start fails. forward is true when the request
-// must go to the Backend instead: a paginated list, or a list the Refresh
-// could not fill.
-func (rt *serverRoute) cachedAnswer(ctx context.Context, method string) (result json.RawMessage, rerr *jsonrpc.Error, forward bool) {
+// Answer answers method ("initialize" or a list) for a client. A part that is
+// missing or older than maxAge waits for a Refresh first (a shared Start +
+// Refresh, or just a Refresh when the Backend runs); the stale value is served
+// only if that Start fails. forward is true when the request must go to the
+// Backend instead: a paginated list, or a list the Refresh could not fill.
+func (k *cacheKeeper) Answer(ctx context.Context, method string) (result json.RawMessage, rerr *jsonrpc.Error, forward bool) {
 	var startErr error
-	e := rt.cache.current()
-	if rt.initializeStale(e) {
-		startErr = rt.refreshWait(ctx, rt.initializeStale)
-		if e = rt.cache.current(); e == nil {
-			return nil, backendRPCError(rt.srv.Name, startErr), false // cold fill failed: nothing to serve
+	e := k.current()
+	if k.initializeStale(e) {
+		startErr = k.refreshWait(ctx, k.initializeStale)
+		if e = k.current(); e == nil {
+			return nil, backendRPCError(k.server, startErr), false // cold fill failed: nothing to serve
 		}
 	}
 	if method == methodInitialize {
 		return e.Initialize, nil, false
 	}
 	if !parseCapabilities(e.Initialize).advertised(capabilityOf(method)) {
-		return nil, rpcErrorFor(rt.srv.Name, jsonrpc.CodeMethodNotFound, "method not found: "+method), false
+		return nil, rpcErrorFor(k.server, jsonrpc.CodeMethodNotFound, "method not found: "+method), false
 	}
 	l, ok := e.Lists[method]
 	if l.Uncacheable {
 		return nil, nil, true
 	}
-	if !ok || rt.expired(l.At) {
+	if !ok || k.expired(l.At) {
 		if startErr == nil {
-			startErr = rt.refreshWait(ctx, rt.listStale(method))
+			startErr = k.refreshWait(ctx, k.listStale(method))
 		}
-		l, ok = rt.cache.current().Lists[method]
+		l, ok = k.current().Lists[method]
 		switch {
 		case ok && l.Uncacheable:
 			return nil, nil, true
 		case !ok && startErr != nil:
-			return nil, backendRPCError(rt.srv.Name, startErr), false
+			return nil, backendRPCError(k.server, startErr), false
 		case !ok:
 			return nil, nil, true // the Backend errored on the list: let it say so
 		}
@@ -166,17 +199,16 @@ func (rt *serverRoute) cachedAnswer(ctx context.Context, method string) (result 
 // refreshWait gets the Backend running (a Start Refreshes by itself) and
 // returns once a Refresh has had its say on whatever stale says is stale.
 // The error is a failed Start; the caller then falls back to stale values.
-func (rt *serverRoute) refreshWait(ctx context.Context, stale func(*cache.Entry) bool) error {
-	release, err := rt.backend.Acquire(ctx) // concurrent callers share one Start (ADR 0004, 0006)
+func (k *cacheKeeper) refreshWait(ctx context.Context, stale func(*cache.Entry) bool) error {
+	release, err := k.be.Acquire(ctx)
 	if err != nil {
-		rt.log.Warn("cache refresh could not start the backend", "err", err)
+		k.log.Warn("cache refresh could not start the backend", "err", err)
 		return err
 	}
 	defer release() // the hold keeps the Backend up for the wait
-	c := &rt.cache
-	c.mu.Lock()
-	if ch := c.refreshing; ch != nil {
-		c.mu.Unlock()
+	k.mu.Lock()
+	if ch := k.refreshing; ch != nil {
+		k.mu.Unlock()
 		select {
 		case <-ch:
 		case <-ctx.Done():
@@ -184,37 +216,42 @@ func (rt *serverRoute) refreshWait(ctx context.Context, stale func(*cache.Entry)
 		}
 		return nil
 	}
-	if !stale(c.entry) { // the Start's own Refresh finished while we were acquiring
-		c.mu.Unlock()
+	if !stale(k.entry) { // the Start's own Refresh finished while we were acquiring
+		k.mu.Unlock()
 		return nil
 	}
 	ch := make(chan struct{})
-	c.refreshing = ch
-	c.mu.Unlock()
-	defer c.end(ch)
-	rt.refresh(ctx, rt.backend.InitializeResult())
+	k.refreshing = ch
+	initResult := k.initResult
+	k.mu.Unlock()
+	defer k.end(ch)
+	k.refresh(ctx, initResult)
 	return nil
 }
 
-// backendStarted runs a Refresh after every Backend Start. It registers the
-// Refresh before the Start returns, so callers who share the Start wait for it.
-func (rt *serverRoute) backendStarted(initResult json.RawMessage, release func()) {
-	c := &rt.cache
+// Started runs a Refresh after every Backend Start, with that Start's
+// initialize result, and releases the Start's hold when it is done. It
+// registers the Refresh before it returns, so callers who share the Start wait
+// for it.
+func (k *cacheKeeper) Started(initResult json.RawMessage, release func()) {
 	ch := make(chan struct{})
-	c.mu.Lock()
-	c.refreshing = ch
-	c.mu.Unlock()
-	// Replay is part of the Start (ADR 0004): the state the last process lost
-	// reaches the Backend before any caller can send it a request.
-	ctx, cancel := context.WithTimeout(rt.ctx, rt.srv.StartTimeout)
-	rt.replayAfterStart(ctx)
-	rt.refreshes.Add(1) // close waits, so no write lands after shutdown
+	k.mu.Lock()
+	if k.ctx.Err() != nil {
+		k.mu.Unlock()
+		release()
+		return
+	}
+	k.initResult = initResult
+	k.refreshing = ch
+	k.wg.Add(1) // Close waits, so no write lands after shutdown
+	k.mu.Unlock()
+	ctx, cancel := context.WithTimeout(k.ctx, k.startTimeout)
 	go func() {
-		defer rt.refreshes.Done()
+		defer k.wg.Done()
 		defer release()
-		defer c.end(ch)
+		defer k.end(ch)
 		defer cancel()
-		rt.refresh(ctx, initResult)
+		k.refresh(ctx, initResult)
 	}()
 }
 
@@ -224,11 +261,11 @@ func (rt *serverRoute) backendStarted(initResult json.RawMessage, release func()
 // uncacheable. A list whose canonical JSON really changed is announced to the
 // Sessions (see commit). Resource templates and the initialize result update
 // silently.
-func (rt *serverRoute) refresh(ctx context.Context, initResult json.RawMessage) {
-	rt.cache.writeMu.Lock()
-	defer rt.cache.writeMu.Unlock()
-	now := rt.p.now()
-	prev := rt.cache.current()
+func (k *cacheKeeper) refresh(ctx context.Context, initResult json.RawMessage) {
+	k.writeMu.Lock()
+	defer k.writeMu.Unlock()
+	now := k.now()
+	prev := k.current()
 	next := &cache.Entry{Initialize: initResult, InitializedAt: now, Lists: map[string]cache.List{}}
 	if prev != nil {
 		next = prev.Clone()
@@ -240,26 +277,26 @@ func (rt *serverRoute) refresh(ctx context.Context, initResult json.RawMessage) 
 			delete(next.Lists, l.method)
 			continue
 		}
-		list, err := rt.fetchList(ctx, l.method, now)
+		list, err := k.fetchList(ctx, l.method, now)
 		if err != nil {
-			rt.log.Warn("list refresh failed, keeping the last good value", "method", l.method, "err", err)
+			k.log.Warn("list refresh failed, keeping the last good value", "method", l.method, "err", err)
 			continue
 		}
 		next.Lists[l.method] = list
 	}
-	rt.commit(prev, next)
+	k.commit(prev, next)
 }
 
 // commit makes next the Server's entry, in memory and on disk, and then tells
 // every Session about each list that really changed from prev, if the
 // Server's capabilities declare listChanged for it. The caller holds writeMu.
-func (rt *serverRoute) commit(prev, next *cache.Entry) {
-	rt.cache.mu.Lock()
-	rt.cache.entry = next
-	rt.cache.mu.Unlock()
-	if rt.cache.store != nil {
-		if err := rt.cache.store.Save(rt.cache.key, next); err != nil {
-			rt.log.Warn("cache entry not written", "err", err)
+func (k *cacheKeeper) commit(prev, next *cache.Entry) {
+	k.mu.Lock()
+	k.entry = next
+	k.mu.Unlock()
+	if k.store != nil {
+		if err := k.store.Save(k.key, next); err != nil {
+			k.log.Warn("cache entry not written", "err", err)
 		}
 	}
 	if prev == nil {
@@ -269,7 +306,7 @@ func (rt *serverRoute) commit(prev, next *cache.Entry) {
 	for _, l := range cachedLists {
 		notification, ok := listChangedNotification(l.method)
 		if ok && listsDiffer(prev.Lists[l.method], next.Lists[l.method]) && caps.listChanged(l.capability) {
-			rt.broadcast(notification, nil)
+			k.announce(notification)
 		}
 	}
 }
@@ -319,59 +356,57 @@ func canonicalJSON(raw json.RawMessage) string {
 	return string(out)
 }
 
-// backendListChanged handles a Backend's own list_changed: the proxy refetches
-// that list itself. A burst coalesces: while one refetch runs, further
-// notifications only mark it to run once more.
-func (rt *serverRoute) backendListChanged(method string) {
-	c := &rt.cache
-	c.mu.Lock()
-	if c.relisting[method] {
-		c.relistAgain[method] = true
-		c.mu.Unlock()
+// ListChanged handles a Backend's own list_changed for the list method: the
+// proxy refetches that list itself. A burst coalesces: while one refetch runs,
+// further notifications only mark it to run once more.
+func (k *cacheKeeper) ListChanged(method string) {
+	k.mu.Lock()
+	if k.relisting[method] {
+		k.relistAgain[method] = true
+		k.mu.Unlock()
 		return
 	}
-	if rt.ctx.Err() != nil {
-		c.mu.Unlock()
+	if k.ctx.Err() != nil {
+		k.mu.Unlock()
 		return
 	}
-	c.relisting[method] = true
-	c.mu.Unlock()
-	rt.refreshes.Add(1)
+	k.relisting[method] = true
+	k.wg.Add(1)
+	k.mu.Unlock()
 	go func() {
-		defer rt.refreshes.Done()
+		defer k.wg.Done()
 		for {
-			rt.relist(method)
-			c.mu.Lock()
-			if !c.relistAgain[method] {
-				delete(c.relisting, method)
-				c.mu.Unlock()
+			k.relist(method)
+			k.mu.Lock()
+			if !k.relistAgain[method] {
+				delete(k.relisting, method)
+				k.mu.Unlock()
 				return
 			}
-			delete(c.relistAgain, method)
-			c.mu.Unlock()
+			delete(k.relistAgain, method)
+			k.mu.Unlock()
 		}
 	}()
 }
 
 // relist refetches one list after the Backend said it changed.
-func (rt *serverRoute) relist(method string) {
-	c := &rt.cache
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	prev := c.current()
+func (k *cacheKeeper) relist(method string) {
+	k.writeMu.Lock()
+	defer k.writeMu.Unlock()
+	prev := k.current()
 	if prev == nil || !parseCapabilities(prev.Initialize).advertised(capabilityOf(method)) {
 		return // nothing cached yet: the Start's Refresh fills it
 	}
-	ctx, cancel := context.WithTimeout(rt.ctx, rt.srv.StartTimeout)
+	ctx, cancel := context.WithTimeout(k.ctx, k.startTimeout)
 	defer cancel()
-	list, err := rt.fetchList(ctx, method, rt.p.now())
+	list, err := k.fetchList(ctx, method, k.now())
 	if err != nil {
-		rt.log.Warn("list refresh failed, keeping the last good value", "method", method, "err", err)
+		k.log.Warn("list refresh failed, keeping the last good value", "method", method, "err", err)
 		return
 	}
 	next := prev.Clone()
 	next.Lists[method] = list
-	rt.commit(prev, next)
+	k.commit(prev, next)
 }
 
 func capabilityOf(method string) string {
@@ -384,8 +419,8 @@ func capabilityOf(method string) string {
 }
 
 // fetchList requests the first page of a list from the Backend.
-func (rt *serverRoute) fetchList(ctx context.Context, method string, now time.Time) (cache.List, error) {
-	resp, err := rt.ledger.Request(ctx, method, nil)
+func (k *cacheKeeper) fetchList(ctx context.Context, method string, now time.Time) (cache.List, error) {
+	resp, err := k.be.Request(ctx, method, nil)
 	if err != nil {
 		return cache.List{}, err
 	}

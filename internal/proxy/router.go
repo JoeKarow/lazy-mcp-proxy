@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
 	"sync"
 	"time"
@@ -21,9 +22,7 @@ type serverRoute struct {
 	log     *slog.Logger
 	ctx     context.Context // ends when the route closes
 	cancel  context.CancelFunc
-	cache   routeCache // the Server's Cache entry (cache.go)
-
-	refreshes sync.WaitGroup // Refreshes started by a Backend Start
+	cache   *cacheKeeper // the Server's Cache entry (cache.go)
 
 	ledger *ledger      // what is In flight
 	replay *replayState // logging level and resource subscriptions, restored on Start
@@ -41,7 +40,22 @@ func newServerRoute(p *Proxy, srv *config.Server) *serverRoute {
 		replay:   newReplayState(),
 	}
 	rt.ctx, rt.cancel = context.WithCancel(context.Background())
-	rt.initCache()
+	var key string
+	if p.cacheStore != nil {
+		key = p.cacheStore.Key(srv, backend.ProtocolVersion)
+	}
+	rt.cache = newCacheKeeper(cacheKeeperConfig{
+		be:           routeBackend{rt},
+		announce:     func(method string) { rt.broadcast(method, nil) },
+		now:          p.now,
+		store:        p.cacheStore,
+		key:          key,
+		server:       srv.Name,
+		maxAge:       srv.CacheMaxAge,
+		startTimeout: srv.StartTimeout,
+		log:          rt.log,
+		ctx:          rt.ctx,
+	})
 	rt.backend = backend.New(backend.Options{
 		Server:    srv,
 		Logger:    rt.log,
@@ -64,6 +78,26 @@ func newServerRoute(p *Proxy, srv *config.Server) *serverRoute {
 		log:     rt.log,
 	})
 	return rt
+}
+
+// routeBackend is the cache keeper's Backend port: the Backend's Acquire and
+// the ledger's Request.
+type routeBackend struct{ rt *serverRoute }
+
+func (b routeBackend) Acquire(ctx context.Context) (func(), error) { return b.rt.backend.Acquire(ctx) }
+
+func (b routeBackend) Request(ctx context.Context, method string, params json.RawMessage) (*jsonrpc.Response, error) {
+	return b.rt.ledger.Request(ctx, method, params)
+}
+
+// backendStarted finishes a Backend Start: replay is part of it (ADR 0004),
+// so the state the last process lost reaches the Backend before any caller
+// can send it a request. The Refresh follows, in the cache keeper.
+func (rt *serverRoute) backendStarted(initResult json.RawMessage, release func()) {
+	ctx, cancel := context.WithTimeout(rt.ctx, rt.srv.StartTimeout)
+	defer cancel()
+	rt.replayAfterStart(ctx)
+	rt.cache.Started(initResult, release)
 }
 
 // routeOutbox is the ledger's outbox: Backend.Send (logged) and the Sessions'
@@ -173,5 +207,5 @@ func (rt *serverRoute) close() {
 		s.close()
 	}
 	rt.backend.Stop()
-	rt.refreshes.Wait()
+	rt.cache.Close()
 }

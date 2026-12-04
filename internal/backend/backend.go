@@ -316,8 +316,9 @@ func (b *Backend) holdLocked() func() {
 // startRun is one Start in progress, shared by every caller that needs it.
 // err is set before done closes.
 type startRun struct {
-	done chan struct{}
-	err  error
+	done   chan struct{}
+	cancel context.CancelFunc // ends the Start's ctx; Stop calls it
+	err    error
 }
 
 // ensureLocked is the only launcher. b.mu is held on entry and on return, and
@@ -356,10 +357,11 @@ func (b *Backend) ensureLocked(ctx context.Context) error {
 			if err := b.gateErrLocked(); err != nil {
 				return err
 			}
-			run := &startRun{done: make(chan struct{})}
+			ctx, cancel := context.WithTimeout(context.Background(), b.opts.Server.StartTimeout)
+			run := &startRun{done: make(chan struct{}), cancel: cancel}
 			b.starting = run
 			b.setStateLocked(StateStarting)
-			go b.runStart(run)
+			go b.runStart(ctx, run)
 		}
 	}
 }
@@ -380,14 +382,16 @@ func (b *Backend) gateErrLocked() error {
 
 // runStart is the one Start, run off every caller's goroutine and context:
 // launch, handshake and OnStart share one start timeout, not the request that
-// asked for it.
-func (b *Backend) runStart(run *startRun) {
-	ctx, cancel := context.WithTimeout(context.Background(), b.opts.Server.StartTimeout)
-	defer cancel()
+// asked for it. Stop cancels ctx, and a Start it cut short is errClosed, not
+// a failed Start.
+func (b *Backend) runStart(ctx context.Context, run *startRun) {
+	defer run.cancel()
 	p, result, err := b.start(ctx)
 	b.mu.Lock()
-	if err == nil && b.closed {
-		p.kill()
+	if b.closed {
+		if err == nil {
+			p.kill()
+		}
 		err = errClosed
 	}
 	if err != nil {
@@ -430,9 +434,11 @@ func (b *Backend) runStart(run *startRun) {
 		// and never reach the launch in ensureLocked.
 		run.err = &StartError{Code: CodeStartFailed, Server: b.opts.Server.Name, Reason: "backend exited during start"}
 	case b.closed:
+		run.err = errClosed
 		b.beginStopLocked()
 		b.mu.Unlock()
-		b.finishStop(p, true) // Stop is waiting on run.done, so it sees the end
+		// A failed OnStart was cut short by Stop: kill, don't wait out StopWait.
+		b.finishStop(p, onStartErr == nil) // Stop waits on run.done, so it sees the end
 		b.mu.Lock()
 	case onStartErr != nil:
 		reason := fmt.Sprintf("start: %v", onStartErr)
@@ -626,7 +632,8 @@ func (b *Backend) Stop() {
 		b.mu.Unlock()
 		<-done
 	case StateStarting:
-		// runStart sees closed and kills what it launched.
+		// Cancelling ends the Start; runStart sees closed and kills the process.
+		b.starting.cancel()
 		done := b.starting.done
 		b.mu.Unlock()
 		<-done

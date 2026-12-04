@@ -252,6 +252,63 @@ func TestStopDuringStartLeavesNothingRunning(t *testing.T) {
 	})
 }
 
+// Stop cuts a Start short instead of waiting out the start timeout: the
+// waiters get errClosed, the process is killed, and the gate stays shut.
+func TestStopCutsAStartShort(t *testing.T) {
+	t.Parallel()
+	hangs := map[string]func(*fakeEnv) []func(*Options){
+		"handshake": func(env *fakeEnv) []func(*Options) {
+			env.mute.Store(true)
+			return nil
+		},
+		"OnStart": func(*fakeEnv) []func(*Options) {
+			return []func(*Options){withOnStart(func(ctx context.Context, _ json.RawMessage, release func()) error {
+				defer release()
+				<-ctx.Done()
+				return ctx.Err()
+			})}
+		},
+	}
+	for name, hang := range hangs {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				env := &fakeEnv{}
+				b := newTestBackend(t, env, hang(env)...)
+				errs := make([]error, 3)
+				var wg sync.WaitGroup
+				for i := range errs {
+					wg.Go(func() { errs[i] = b.ensure(context.Background()) })
+				}
+				synctest.Wait()
+				if got := b.State(); got != StateStarting {
+					t.Fatalf("State = %v, want starting", got)
+				}
+				at := time.Now()
+				b.Stop()
+				wg.Wait()
+				if d := time.Since(at); d > time.Second {
+					t.Errorf("Stop took %v, want well under the 30s start timeout", d)
+				}
+				for _, err := range errs {
+					if !errors.Is(err, errClosed) {
+						t.Errorf("ensure = %v, want errClosed", err)
+					}
+				}
+				if got := b.State(); got != StateStopped {
+					t.Errorf("State = %v, want stopped", got)
+				}
+				if env.live.Load() != 0 || b.Status().RetryAt != (time.Time{}) {
+					t.Errorf("live %d, retry at %v; want nothing running and the gate shut", env.live.Load(), b.Status().RetryAt)
+				}
+				if b.holdsA.Load() != 0 {
+					t.Errorf("holds = %d, want OnStart's released", b.holdsA.Load())
+				}
+			})
+		})
+	}
+}
+
 // A crash's OnExit cleanup finishes before a request can Start the next
 // process, so it can only ever touch the dead process's calls.
 func TestOnExitRunsBeforeANewStartCanBegin(t *testing.T) {

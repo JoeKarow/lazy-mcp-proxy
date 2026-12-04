@@ -64,6 +64,28 @@ func TestCloseErrorsARequestWaitingForAStart(t *testing.T) {
 	}
 }
 
+// A Backend still in its Start does not hold shutdown to the start timeout.
+func TestCloseDoesNotWaitOutASlowStart(t *testing.T) {
+	t.Parallel()
+	h := startProxy(t, map[string]fakeSpec{"s": {Args: []string{"--start-delay", "20s"}, StartTimeout: "60s"}})
+	reply := make(chan rawResponse, 1)
+	go func() { reply <- h.raw(http.MethodPost, "s", nil, initializeBody) }()
+	h.waitStatus("the Start in progress", func(b statusBody) bool { return b.Servers["s"].State == "starting" })
+
+	closed := make(chan struct{})
+	go func() { h.Proxy.Close(); close(closed) }()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not return while a Backend was mid-Start")
+	}
+	select {
+	case <-reply:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the initialize that raced the shutdown was never answered")
+	}
+}
+
 func TestRequestsAfterCloseAreRefused(t *testing.T) {
 	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"s": {}})

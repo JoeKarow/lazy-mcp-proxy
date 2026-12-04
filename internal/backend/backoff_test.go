@@ -13,17 +13,6 @@ import (
 	"github.com/JoeKarow/lazy-mcp-proxy/internal/config"
 )
 
-func newGateBackend(t *testing.T, env *fakeEnv, base, ceiling time.Duration) *Backend {
-	b := New(Options{
-		Server:      &config.Server{Name: "s", Idle: testIdle, StartTimeout: 30 * time.Second},
-		BackoffBase: base,
-		BackoffMax:  ceiling,
-	})
-	b.launchFn = env.launch
-	t.Cleanup(b.Stop)
-	return b
-}
-
 func startErr(t *testing.T, err error) *StartError {
 	t.Helper()
 	var se *StartError
@@ -96,7 +85,7 @@ func TestSharedStartFailureReachesEveryWaiter(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		env := &fakeEnv{launchDelay: time.Second}
 		env.failLaunch.Store(true)
-		b := newGateBackend(t, env, time.Second, time.Minute)
+		b := newTestBackend(t, env, withBackoff(time.Second, time.Minute))
 		errs := make([]error, 4)
 		var wg sync.WaitGroup
 		for i := range errs {
@@ -121,7 +110,7 @@ func TestBackoffGateDoublesAndCaps(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		env := &fakeEnv{}
 		env.failLaunch.Store(true)
-		b := newGateBackend(t, env, time.Second, 4*time.Second)
+		b := newTestBackend(t, env, withBackoff(time.Second, 4*time.Second))
 		ctx := context.Background()
 
 		first := startErr(t, b.Ensure(ctx))
@@ -160,7 +149,7 @@ func TestSuccessResetsBackoff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		env := &fakeEnv{}
 		env.failLaunch.Store(true)
-		b := newGateBackend(t, env, time.Second, time.Minute)
+		b := newTestBackend(t, env, withBackoff(time.Second, time.Minute))
 		ctx := context.Background()
 		startErr(t, b.Ensure(ctx))
 		time.Sleep(time.Second)
@@ -190,7 +179,7 @@ func TestCrashAndTimeoutDuringStartOpenTheGate(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		env := &fakeEnv{}
 		env.dieOnInit.Store(true)
-		b := newGateBackend(t, env, time.Second, time.Minute)
+		b := newTestBackend(t, env, withBackoff(time.Second, time.Minute))
 		ctx := context.Background()
 		if startErr(t, b.Ensure(ctx)).Code != CodeStartFailed || b.State() != StateBackoff {
 			t.Fatalf("crash during Start: state %v", b.State())

@@ -37,20 +37,6 @@ func cacheHolds(t *testing.T, h *harness, s string) bool {
 	return false
 }
 
-func hasTool(t *testing.T, cs *mcp.ClientSession, name string) bool {
-	t.Helper()
-	res, err := cs.ListTools(context.Background(), nil)
-	if err != nil {
-		t.Fatalf("tools/list: %v", err)
-	}
-	for _, tool := range res.Tools {
-		if tool.Name == name {
-			return true
-		}
-	}
-	return false
-}
-
 func TestListChangedFansOutToEverySession(t *testing.T) {
 	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"s": {}})

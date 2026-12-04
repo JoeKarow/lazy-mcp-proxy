@@ -337,9 +337,9 @@ func TestCrashErrorsInFlightAndNextCallRestarts(t *testing.T) {
 	}
 }
 
-// A crash cancels the Backend's pending request to a Session toward that
+// A crash cancels the Backend's In flight request to a Session toward that
 // Session, and the call that was waiting gets -32603.
-func TestCrashCancelsPendingServerRequestToSession(t *testing.T) {
+func TestCrashCancelsInFlightServerRequestToSession(t *testing.T) {
 	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"s": {}})
 	gate := newElicitGate()
@@ -385,18 +385,11 @@ func TestConcurrentFirstCallsShareOneStart(t *testing.T) {
 	}
 }
 
-func bootCount(h *harness) int {
-	return strings.Count(h.Logs.String(), "fake: failing start on request")
-}
-
 // A failing Server opens the gate: requests inside the window get -32010 with
 // the last reason and spawn nothing; once it closes one retry happens.
 func TestFailStartOpensBackoffGate(t *testing.T) {
 	t.Parallel()
-	h := startProxy(t, map[string]fakeSpec{"bad": {Args: []string{"--fail-start"}}}, func(o *proxy.Options) {
-		o.BackoffBase = 600 * time.Millisecond
-		o.BackoffMax = 5 * time.Second
-	})
+	h := startProxy(t, map[string]fakeSpec{"bad": {Args: []string{"--fail-start"}}}, withBackoff(600*time.Millisecond, 5*time.Second))
 	if r := h.raw(http.MethodPost, "bad", nil, initializeBody); r.RPCError() != backend.CodeStartFailed {
 		t.Fatalf("first request: code %d (%q), want -32010", r.RPCError(), r.Body)
 	}
@@ -407,14 +400,14 @@ func TestFailStartOpensBackoffGate(t *testing.T) {
 			t.Fatalf("request inside the window: code %d (%q), want -32010 naming the server and the gate", r.RPCError(), r.Body)
 		}
 	}
-	if n := bootCount(h); n != 1 {
+	if n := h.failedStarts(); n != 1 {
 		t.Fatalf("%d processes launched inside the window, want 1", n)
 	}
 	eventually(t, "the retry after the window", func() bool {
 		h.raw(http.MethodPost, "bad", nil, initializeBody)
-		return bootCount(h) >= 2
+		return h.failedStarts() >= 2
 	})
-	if n := bootCount(h); n != 2 {
+	if n := h.failedStarts(); n != 2 {
 		t.Errorf("%d launches, want exactly one retry (the window doubled)", n)
 	}
 }

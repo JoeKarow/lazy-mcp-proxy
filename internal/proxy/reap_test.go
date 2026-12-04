@@ -8,30 +8,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/JoeKarow/lazy-mcp-proxy/internal/proxy"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 const reapIdle = "300ms"
 
-func withStopWait(d time.Duration) func(*proxy.Options) {
-	return func(o *proxy.Options) { o.StopWait = d }
-}
-
 func alive(pid int) bool { return syscall.Kill(pid, 0) == nil }
-
-func waitStarts(t *testing.T, h *harness, name string, n int) []pidEntry {
-	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		if s := h.Starts(name); len(s) >= n {
-			return s
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatalf("fewer than %d starts of %s", n, name)
-	return nil
-}
 
 func TestIdleReapKillsTheWholeProcessGroup(t *testing.T) {
 	t.Parallel()

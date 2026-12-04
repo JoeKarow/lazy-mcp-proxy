@@ -12,19 +12,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/JoeKarow/lazy-mcp-proxy/internal/proxy"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // Server->client routing, progress, cancellation and replay (ADR 0003).
-
-func withCancelGrace(d time.Duration) func(*proxy.Options) {
-	return func(o *proxy.Options) { o.CancelGrace = d }
-}
-
-func withServerRequestTimeout(d time.Duration) func(*proxy.Options) {
-	return func(o *proxy.Options) { o.ServerRequestTimeout = d }
-}
 
 func testClient(opts *mcp.ClientOptions) *mcp.Client {
 	return mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0"}, opts)
@@ -203,7 +194,7 @@ func TestBackendCancelOfItsRequestReachesTheSession(t *testing.T) {
 	waitClosed(t, gate.cancelled, "the Backend's cancel to reach the client")
 }
 
-func TestEndingASessionReleasesItsPendingServerRequest(t *testing.T) {
+func TestEndingASessionReleasesItsInFlightServerRequest(t *testing.T) {
 	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"s": {Idle: reapIdle}})
 	gate := newElicitGate()
@@ -313,7 +304,7 @@ func TestCancelledRequestKeepsTheBackendForTheGraceThenReleasesIt(t *testing.T) 
 }
 
 // endSession ends a client's Session with a DELETE, without the client's own
-// Close, which waits for the calls it still has pending.
+// Close, which waits for the calls it still has In flight.
 func endSession(t *testing.T, h *harness, name string, cs *mcp.ClientSession) {
 	t.Helper()
 	if r := h.raw(http.MethodDelete, name, map[string]string{"Mcp-Session-Id": cs.ID()}, ""); r.Status != http.StatusNoContent {
@@ -322,7 +313,7 @@ func endSession(t *testing.T, h *harness, name string, cs *mcp.ClientSession) {
 }
 
 // abandonOnCleanup returns a context that ends when the test does, before the
-// client's Close (which waits for its pending calls) runs.
+// client's Close (which waits for its In flight calls) runs.
 func abandonOnCleanup(t *testing.T) context.Context {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)

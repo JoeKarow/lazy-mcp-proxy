@@ -7,13 +7,13 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
 
-	"github.com/JoeKarow/lazy-mcp-proxy/internal/proxy"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -35,10 +35,6 @@ func (c *clock) Advance(d time.Duration) {
 	c.mu.Unlock()
 }
 
-func withClock(c *clock) func(*proxy.Options) {
-	return func(o *proxy.Options) { o.Now = c.Now }
-}
-
 func listTools(t *testing.T, cs *mcp.ClientSession) []string {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -51,6 +47,12 @@ func listTools(t *testing.T, cs *mcp.ClientSession) []string {
 		names = append(names, tool.Name)
 	}
 	return names
+}
+
+// hasTool reports whether a Server lists the named tool.
+func hasTool(t *testing.T, cs *mcp.ClientSession, name string) bool {
+	t.Helper()
+	return slices.Contains(listTools(t, cs), name)
 }
 
 // rawCall sends one request with no params on an existing Session.
@@ -79,13 +81,6 @@ func cacheFiles(t *testing.T, dir string) []string {
 		t.Fatal(err)
 	}
 	return files
-}
-
-func wantStarts(t *testing.T, h *harness, name string, n int) {
-	t.Helper()
-	if got := len(h.Starts(name)); got != n {
-		t.Fatalf("%s: %d Backend Starts in the pid log, want %d", name, got, n)
-	}
 }
 
 func TestCachedInitializeAndListNeedNoBackendAfterAReap(t *testing.T) {
@@ -235,7 +230,7 @@ func TestChangedArgOrEnvValueIsANewCacheEntry(t *testing.T) {
 			second := startProxyIn(t, dir, map[string]fakeSpec{"s": changed})
 			second.Connect("s") // a new key has no entry: this Starts a Backend
 			wantStarts(t, second, "s", 2)
-			// The old entry matches no configured Server now, so boot pruned it;
+			// The old entry matches no configured Server now, so proxy startup pruned it;
 			// what remains is the changed launch's own entry.
 			if after := cacheFiles(t, second.CacheDir()); len(after) != 1 || after[0] == before[0] {
 				t.Errorf("cache files %v, want one new entry (was %v)", after, before)
@@ -300,7 +295,7 @@ func TestCorruptEntryIsTreatedAsMissingAndRewritten(t *testing.T) {
 	}
 }
 
-func TestBootDeletesEntriesOfNoConfiguredServer(t *testing.T) {
+func TestProxyStartupDeletesEntriesOfNoConfiguredServer(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	first := startProxyIn(t, dir, map[string]fakeSpec{"gone": {Idle: reapIdle}})
@@ -313,6 +308,6 @@ func TestBootDeletesEntriesOfNoConfiguredServer(t *testing.T) {
 
 	startProxyIn(t, dir, map[string]fakeSpec{"other": {Idle: reapIdle}})
 	if n := len(cacheFiles(t, first.CacheDir())); n != 0 {
-		t.Errorf("%d orphan cache files survived boot", n)
+		t.Errorf("%d orphan cache files survived proxy startup", n)
 	}
 }

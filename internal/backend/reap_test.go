@@ -104,8 +104,20 @@ func (p *fakeProc) SessionID() string { return "" }
 
 const testIdle = 10 * time.Second
 
-func newTestBackend(t *testing.T, env *fakeEnv) *Backend {
-	b := New(Options{Server: &config.Server{Name: "s", Idle: testIdle, StartTimeout: 30 * time.Second}})
+func withBackoff(base, ceiling time.Duration) func(*Options) {
+	return func(o *Options) { o.BackoffBase, o.BackoffMax = base, ceiling }
+}
+
+func asResident(o *Options) { o.Resident = true }
+
+// newTestBackend is a Backend for Server "s" launched by env, with its
+// Options adjusted by mutate.
+func newTestBackend(t *testing.T, env *fakeEnv, mutate ...func(*Options)) *Backend {
+	opts := Options{Server: &config.Server{Name: "s", Idle: testIdle, StartTimeout: 30 * time.Second}}
+	for _, m := range mutate {
+		m(&opts)
+	}
+	b := New(opts)
 	b.launchFn = env.launch
 	t.Cleanup(func() { // inside the bubble: leaves no read loop behind
 		if env.stopGate != nil {

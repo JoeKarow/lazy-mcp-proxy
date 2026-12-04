@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -176,7 +177,58 @@ func (h *harness) Starts(name string) []pidEntry {
 			out = append(out, e)
 		}
 	}
+	if err := sc.Err(); err != nil {
+		h.t.Fatal(err)
+	}
 	return out
+}
+
+// waitStarts polls until the Server's pid log holds at least n Starts and
+// returns them.
+func waitStarts(t *testing.T, h *harness, name string, n int) []pidEntry {
+	t.Helper()
+	var starts []pidEntry
+	eventually(t, fmt.Sprintf("%d Starts of %s", n, name), func() bool {
+		starts = h.Starts(name)
+		return len(starts) >= n
+	})
+	return starts
+}
+
+// wantStarts fails unless the pid log holds exactly n Starts right now.
+func wantStarts(t *testing.T, h *harness, name string, n int) {
+	t.Helper()
+	if got := len(h.Starts(name)); got != n {
+		t.Fatalf("%s: %d Backend Starts in the pid log, want %d", name, got, n)
+	}
+}
+
+// failedStarts counts the launches of a --fail-start fake, which dies before
+// it reaches the pid log, by the stderr line the proxy logged for each.
+func (h *harness) failedStarts() int {
+	return strings.Count(h.Logs.String(), "fake: failing start on request")
+}
+
+// Options mutators for startProxy.
+
+func withClock(c *clock) func(*proxy.Options) {
+	return func(o *proxy.Options) { o.Now = c.Now }
+}
+
+func withStopWait(d time.Duration) func(*proxy.Options) {
+	return func(o *proxy.Options) { o.StopWait = d }
+}
+
+func withBackoff(base, ceiling time.Duration) func(*proxy.Options) {
+	return func(o *proxy.Options) { o.BackoffBase, o.BackoffMax = base, ceiling }
+}
+
+func withCancelGrace(d time.Duration) func(*proxy.Options) {
+	return func(o *proxy.Options) { o.CancelGrace = d }
+}
+
+func withServerRequestTimeout(d time.Duration) func(*proxy.Options) {
+	return func(o *proxy.Options) { o.ServerRequestTimeout = d }
 }
 
 func atoi(t *testing.T, s string) int {

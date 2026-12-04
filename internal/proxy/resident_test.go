@@ -7,17 +7,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/JoeKarow/lazy-mcp-proxy/internal/proxy"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-func withBackoff(base, ceiling time.Duration) func(*proxy.Options) {
-	return func(o *proxy.Options) { o.BackoffBase, o.BackoffMax = base, ceiling }
-}
-
-// A Resident Server is running right after boot with no client request, and
+// A Resident Server is running right after proxy startup with no client request, and
 // stays up past the idle time that Reaps its lazy sibling.
-func TestResidentStartsAtBootAndIsNeverReaped(t *testing.T) {
+func TestResidentStartsWithTheProxyAndIsNeverReaped(t *testing.T) {
 	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{
 		"res":  {Resident: true, Idle: reapIdle},
@@ -25,7 +20,7 @@ func TestResidentStartsAtBootAndIsNeverReaped(t *testing.T) {
 	})
 	res := waitStarts(t, h, "res", 1)[0] // nobody has connected
 	if n := len(h.Starts("lazy")); n != 0 {
-		t.Fatalf("lazy sibling started at boot: %d starts", n)
+		t.Fatalf("lazy sibling started at proxy startup: %d starts", n)
 	}
 	callText(t, h.Connect("lazy"), "echo", map[string]any{"text": "hi"})
 	waitGone(t, waitStarts(t, h, "lazy", 1)[0].Pgid, 10*time.Second)
@@ -38,7 +33,7 @@ func TestResidentStartsAtBootAndIsNeverReaped(t *testing.T) {
 	}
 	// A request is served by the Backend already running.
 	if got := callText(t, h.Connect("res"), "count", nil); got != "1" {
-		t.Fatalf("count = %q, want 1 from the boot process", got)
+		t.Fatalf("count = %q, want 1 from the first Start's process", got)
 	}
 }
 

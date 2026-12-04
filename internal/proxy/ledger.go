@@ -78,13 +78,13 @@ type clock func(d time.Duration, f func()) (stop func() bool)
 func realClock(d time.Duration, f func()) func() bool { return time.AfterFunc(d, f).Stop }
 
 type ledgerConfig struct {
-	Server               string // for error messages
-	Backend              backendPort
-	Out                  outbox
-	Clock                clock // default realClock
-	CancelGrace          time.Duration
-	ServerRequestTimeout time.Duration
-	Log                  *slog.Logger
+	server  string // for error messages
+	be      backendPort
+	out     outbox
+	after   clock         // default realClock
+	grace   time.Duration // how long a cancelled request stays In flight
+	srvWait time.Duration // how long a Backend request waits for its Session
+	log     *slog.Logger
 }
 
 // callKey names a request of one Session by the id the client chose.
@@ -109,12 +109,6 @@ type sessionCall struct {
 	stopGrace func() bool // stops the grace of a cancelled call
 }
 
-// ownCall is a request of the proxy's own (Refresh, relist, replay): its
-// answer goes to a waiting goroutine, never to a Session.
-type ownCall struct {
-	answer chan *jsonrpc.Response // buffered: never blocks
-}
-
 // serverCall is a Backend request to a Session, not yet answered. It is In
 // flight: it holds the Backend until it ends.
 type serverCall struct {
@@ -126,20 +120,14 @@ type serverCall struct {
 }
 
 type ledger struct {
-	server  string
-	be      backendPort
-	out     outbox
-	after   clock
-	grace   time.Duration
-	srvWait time.Duration
-	log     *slog.Logger
+	ledgerConfig
 
 	nextToken atomic.Int64 // progress tokens handed to the Backend
 	nextSrvID atomic.Int64 // ids of the Backend's requests to Sessions
 
 	mu       sync.Mutex
-	calls    map[int64]*sessionCall // Backend request id -> originator
-	own      map[int64]*ownCall     // Backend request id -> waiter
+	calls    map[int64]*sessionCall           // Backend request id -> originator
+	own      map[int64]chan *jsonrpc.Response // Backend request id -> the proxy's own waiter (buffered)
 	waiting  map[callKey]context.CancelFunc
 	tokens   map[string]*sessionCall // remapped progress token -> originator
 	srvCalls map[callKey]*serverCall // Backend requests to Sessions, by Session and id sent
@@ -148,19 +136,13 @@ type ledger struct {
 
 func newLedger(cfg ledgerConfig) *ledger {
 	l := &ledger{
-		server:   cfg.Server,
-		be:       cfg.Backend,
-		out:      cfg.Out,
-		after:    cfg.Clock,
-		grace:    cfg.CancelGrace,
-		srvWait:  cfg.ServerRequestTimeout,
-		log:      cfg.Log,
-		calls:    map[int64]*sessionCall{},
-		own:      map[int64]*ownCall{},
-		waiting:  map[callKey]context.CancelFunc{},
-		tokens:   map[string]*sessionCall{},
-		srvCalls: map[callKey]*serverCall{},
-		srvByID:  map[jsonrpc.ID]*serverCall{},
+		ledgerConfig: cfg,
+		calls:        map[int64]*sessionCall{},
+		own:          map[int64]chan *jsonrpc.Response{},
+		waiting:      map[callKey]context.CancelFunc{},
+		tokens:       map[string]*sessionCall{},
+		srvCalls:     map[callKey]*serverCall{},
+		srvByID:      map[jsonrpc.ID]*serverCall{},
 	}
 	if l.after == nil {
 		l.after = realClock
@@ -366,7 +348,7 @@ func (l *ledger) Response(resp *jsonrpc.Response) {
 		l.end(c, resp)
 		l.settle(c.sess)
 	case o != nil:
-		o.answer <- resp
+		o <- resp
 	default:
 		l.log.Debug("response for an unknown request id", "id", key) // a dropped late reply, usually
 	}
@@ -382,7 +364,7 @@ func (l *ledger) Request(ctx context.Context, method string, params json.RawMess
 	defer release()
 	id := l.be.NextID()
 	key := id.Raw().(int64)
-	o := &ownCall{answer: make(chan *jsonrpc.Response, 1)}
+	o := make(chan *jsonrpc.Response, 1)
 	l.mu.Lock()
 	l.own[key] = o
 	l.mu.Unlock()
@@ -396,7 +378,7 @@ func (l *ledger) Request(ctx context.Context, method string, params json.RawMess
 		return nil, err
 	}
 	select {
-	case resp := <-o.answer:
+	case resp := <-o:
 		return resp, nil
 	case <-ctx.Done():
 		forget()
@@ -412,14 +394,14 @@ func (l *ledger) BackendExited() {
 	l.calls = map[int64]*sessionCall{}
 	l.tokens = map[string]*sessionCall{}
 	own := l.own
-	l.own = map[int64]*ownCall{}
+	l.own = map[int64]chan *jsonrpc.Response{}
 	srvCalls := l.dropServerCallsLocked(func(*serverCall) bool { return true })
 	l.mu.Unlock()
 	for _, c := range calls {
 		l.end(c, &jsonrpc.Response{Error: l.rpcErr(jsonrpc.CodeInternalError, "backend exited")})
 	}
 	for _, o := range own {
-		o.answer <- &jsonrpc.Response{Error: l.rpcErr(jsonrpc.CodeInternalError, "backend exited")}
+		o <- &jsonrpc.Response{Error: l.rpcErr(jsonrpc.CodeInternalError, "backend exited")}
 	}
 	for _, c := range srvCalls {
 		l.finishServerCall(c, nil, true)
@@ -715,10 +697,7 @@ func (l *ledger) finishServerCall(c *serverCall, answer *jsonrpc.Response, cance
 	c.stopTimer()
 	c.release()
 	if answer != nil {
-		answer.ID = c.backendID
-		if err := l.out.SendBackend(context.Background(), "", answer); err != nil {
-			l.log.Debug("answering a backend request failed", "err", err)
-		}
+		l.answerBackend(c.backendID, answer.Result, answer.Error)
 	}
 	if cancelSession {
 		l.notify(c.sess, methodCancelled, cancelParams(c.clientID.Raw(), "the request ended"))

@@ -294,8 +294,8 @@ func newLedgerEnv(t *testing.T) *ledgerEnv {
 	e := &ledgerEnv{t: t, be: &fakeBackend{t: t}, clk: &fakeClock{}}
 	e.out = &fakeOutbox{t: t, be: e.be, writeErr: map[string]error{}}
 	e.l = newLedger(ledgerConfig{
-		Server: "srv", Backend: e.be, Out: e.out, Clock: e.clk.after,
-		CancelGrace: testGrace, ServerRequestTimeout: testSrvWait,
+		server: "srv", be: e.be, out: e.out, after: e.clk.after,
+		grace: testGrace, srvWait: testSrvWait,
 	})
 	e.out.l = e.l
 	return e

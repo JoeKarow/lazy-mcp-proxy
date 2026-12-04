@@ -60,12 +60,12 @@ func newServerRoute(p *Proxy, srv *config.Server) *serverRoute {
 		BackoffMax:  p.timing.BackoffMax,
 	})
 	rt.ledger = newLedger(ledgerConfig{
-		Server:               srv.Name,
-		Backend:              rt.backend,
-		Out:                  routeOutbox{rt},
-		CancelGrace:          p.timing.CancelGrace,
-		ServerRequestTimeout: p.timing.ServerRequestTimeout,
-		Log:                  rt.log,
+		server:  srv.Name,
+		be:      rt.backend,
+		out:     routeOutbox{rt},
+		grace:   p.timing.CancelGrace,
+		srvWait: p.timing.ServerRequestTimeout,
+		log:     rt.log,
 	})
 	return rt
 }

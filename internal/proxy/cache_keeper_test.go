@@ -60,6 +60,7 @@ type keeperBackend struct {
 	mu       sync.Mutex
 	k        *cacheKeeper
 	running  bool
+	started  chan struct{} // closed once the current Start has called Started
 	startErr error
 	init     json.RawMessage
 	lists    map[string]string // first-page result by method
@@ -125,11 +126,15 @@ func (b *keeperBackend) Acquire(ctx context.Context) (func(), error) {
 	if start {
 		b.running = true
 		b.starts++
+		b.started = make(chan struct{})
 	}
-	init := b.init
+	init, started := b.init, b.started
 	b.mu.Unlock()
 	if start {
 		b.k.Started(init, b.take())
+		close(started)
+	} else {
+		<-started // callers share the one Start, as the real Backend's do
 	}
 	return b.take(), nil
 }

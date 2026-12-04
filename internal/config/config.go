@@ -197,7 +197,7 @@ func parseServer(name string, raw json.RawMessage, defaults options, fail failFu
 	}
 	if v, ok := entry["env"]; ok {
 		var env map[string]string
-		if err := decode(v, &env); err != nil {
+		if err := decode(v, &env); err != nil || isNull(v) {
 			f("env", "must be an object of strings")
 		} else {
 			s.Env = env
@@ -210,7 +210,7 @@ func parseServer(name string, raw json.RawMessage, defaults options, fail failFu
 		}
 	}
 	if v, ok := entry["enabled"]; ok {
-		if err := decode(v, &s.Enabled); err != nil {
+		if err := decode(v, &s.Enabled); err != nil || isNull(v) {
 			f("enabled", "must be a boolean")
 		}
 	}
@@ -274,7 +274,7 @@ func parseOptions(raw json.RawMessage, server string, perServer bool, fail failF
 				continue
 			}
 			var b bool
-			if err := decode(v, &b); err != nil {
+			if err := decode(v, &b); err != nil || isNull(v) {
 				fail(server, field, "must be a boolean")
 				continue
 			}

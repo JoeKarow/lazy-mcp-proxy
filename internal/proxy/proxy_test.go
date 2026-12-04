@@ -172,13 +172,13 @@ func TestStatusShape(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
 		t.Fatal(err)
 	}
-	// mcp-proxy's three keys, plus the version ADR 0006 puts in /status.
-	for _, k := range []string{"api_last_activity", "active_sse_connections", "server_instances", "version"} {
+	// mcp-proxy's three keys, plus the servers map and the version ADR 0006 puts in /status.
+	for _, k := range []string{"api_last_activity", "active_sse_connections", "server_instances", "servers", "version"} {
 		if _, ok := got[k]; !ok {
 			t.Errorf("missing key %q in %v", k, got)
 		}
 	}
-	if len(got) != 4 {
+	if len(got) != 5 {
 		t.Errorf("unexpected keys: %v", got)
 	}
 	if got["active_sse_connections"] != float64(0) {

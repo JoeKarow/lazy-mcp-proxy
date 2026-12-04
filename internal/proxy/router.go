@@ -265,6 +265,35 @@ func (rt *serverRoute) session(id string) *session {
 	return rt.sessions[id]
 }
 
+// status is the Server's /status entry. It reads the Backend's lock-free
+// Status, so it never starts or waits for one. pid appears only while running,
+// last_error and retry_at only in backoff, and last_used (when the Backend
+// last had a hold taken or released) is null before the first use.
+func (rt *serverRoute) status(format func(time.Time) string) map[string]any {
+	st := rt.backend.Status()
+	rt.mu.Lock()
+	sessions := len(rt.sessions)
+	rt.mu.Unlock()
+	out := map[string]any{
+		"state":     st.State.String(),
+		"resident":  rt.srv.Resident(),
+		"sessions":  sessions,
+		"in_flight": st.InFlight,
+		"last_used": nil,
+	}
+	if !st.LastUsed.IsZero() {
+		out["last_used"] = format(st.LastUsed)
+	}
+	if st.State == backend.StateRunning {
+		out["pid"] = st.PID
+	}
+	if st.State == backend.StateBackoff {
+		out["last_error"] = st.LastError
+		out["retry_at"] = format(st.RetryAt)
+	}
+	return out
+}
+
 // close ends every Session and stops the Backend.
 func (rt *serverRoute) close() {
 	rt.cancel()

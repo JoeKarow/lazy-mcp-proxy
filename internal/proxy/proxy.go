@@ -247,20 +247,26 @@ func (p *Proxy) serveStatus(w http.ResponseWriter, r *http.Request) {
 	p.mu.Unlock()
 
 	instances := map[string]string{}
+	servers := map[string]any{}
 	for _, s := range p.cfg.Enabled() {
 		instances[s.Name] = "configured"
+		servers[s.Name] = p.routes[s.Name].status(p.timeFormat)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	if r.Method == http.MethodHead {
 		return
 	}
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"api_last_activity":      last.UTC().Format(time.RFC3339Nano),
+		"api_last_activity":      p.timeFormat(last),
 		"active_sse_connections": p.activeSSE.Load(),
 		"server_instances":       instances,
+		"servers":                servers,
 		"version":                p.version,
 	})
 }
+
+// timeFormat is the one format /status uses for every timestamp.
+func (p *Proxy) timeFormat(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
 
 // isLocalHost reports whether a Host header names this machine.
 func isLocalHost(hostport string) bool {

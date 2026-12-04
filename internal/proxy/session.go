@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,7 +38,8 @@ type session struct {
 	route     *serverRoute
 	transport *mcp.StreamableServerTransport
 	conn      mcp.Connection
-	version   string // the Backend's protocol version, which the client is told
+	version   string          // the Backend's protocol version, which the client is told
+	init      json.RawMessage // the initialize result the Session was minted with, version included
 	ctx       context.Context
 	cancel    context.CancelFunc
 
@@ -73,20 +76,35 @@ func (rt *serverRoute) servePOST(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Accept must contain both 'application/json' and 'text/event-stream'", http.StatusBadRequest)
 		return
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBody))
-	if err != nil {
-		http.Error(w, "failed to read body", http.StatusBadRequest)
-		return
-	}
 	if r.Header.Get(sessionHeader) == "" {
-		rt.postWithoutSession(w, r, body)
+		body, ok := readBody(w, r)
+		if ok {
+			rt.postWithoutSession(w, r, body)
+		}
 		return
 	}
 	s := rt.lookup(w, r)
 	if s == nil {
 		return
 	}
-	s.serve(w, r, body)
+	// The request is activity from its first byte, so a body that is slow to
+	// arrive cannot see its Session expire under it.
+	if !s.begin(w) {
+		return
+	}
+	defer s.end()
+	if body, ok := readBody(w, r); ok {
+		s.serveBegun(w, r, body)
+	}
+}
+
+func readBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBody))
+	if err != nil {
+		http.Error(w, "failed to read body", http.StatusBadRequest)
+		return nil, false
+	}
+	return body, true
 }
 
 // postWithoutSession admits only a legacy initialize. Anything else with no
@@ -106,6 +124,10 @@ func (rt *serverRoute) postWithoutSession(w http.ResponseWriter, r *http.Request
 		}
 		rt.writeRPCError(w, http.StatusBadRequest, id, jsonrpc.CodeInvalidRequest,
 			"a Session must start with initialize; this server speaks the legacy protocol only")
+		return
+	}
+	if err := checkInitializeParams(req.Params); err != nil {
+		rt.writeRPCError(w, http.StatusBadRequest, req.ID.Raw(), jsonrpc.CodeInvalidParams, "invalid initialize params: "+err.Error())
 		return
 	}
 	// initialize is answered from the Cache entry; only a cold or expired one
@@ -184,6 +206,7 @@ func (rt *serverRoute) newSession(initResult json.RawMessage) (*session, error) 
 		id:        rand.Text(), // ASCII, within 0x21-0x7E
 		route:     rt,
 		version:   version,
+		init:      initResult,
 		transport: &mcp.StreamableServerTransport{},
 	}
 	s.transport.SessionID = s.id
@@ -208,6 +231,31 @@ func (rt *serverRoute) newSession(initResult json.RawMessage) (*session, error) 
 	return s, nil
 }
 
+// checkInitializeParams checks what the spec requires of an initialize: a
+// protocolVersion string, a capabilities object and a clientInfo object with
+// a name.
+func checkInitializeParams(params json.RawMessage) error {
+	var p struct {
+		ProtocolVersion *string                    `json:"protocolVersion"`
+		Capabilities    map[string]json.RawMessage `json:"capabilities"`
+		ClientInfo      *struct {
+			Name *string `json:"name"`
+		} `json:"clientInfo"`
+	}
+	if err := json.Unmarshal(params, &p); err != nil {
+		return err
+	}
+	switch {
+	case p.ProtocolVersion == nil:
+		return errors.New("protocolVersion is required")
+	case p.Capabilities == nil:
+		return errors.New("capabilities is required")
+	case p.ClientInfo == nil || p.ClientInfo.Name == nil:
+		return errors.New("clientInfo with a name is required")
+	}
+	return nil
+}
+
 func protocolVersionOf(result json.RawMessage) (string, error) {
 	var got struct {
 		ProtocolVersion string `json:"protocolVersion"`
@@ -219,15 +267,29 @@ func protocolVersionOf(result json.RawMessage) (string, error) {
 // serve hands one HTTP request to the transport, counting it as activity for
 // as long as it lasts (a GET stream lasts until it closes).
 func (s *session) serve(w http.ResponseWriter, r *http.Request, body []byte) {
+	if !s.begin(w) {
+		return
+	}
+	defer s.end()
+	s.serveBegun(w, r, body)
+}
+
+// begin counts an HTTP request as activity until end, or answers 404 when the
+// Session has already ended.
+func (s *session) begin(w http.ResponseWriter) bool {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		s.route.writeRPCError(w, http.StatusNotFound, nil, codeUnknownSession, "session not found")
-		return
+		return false
 	}
 	s.openRequests++
 	s.mu.Unlock()
-	defer s.end()
+	return true
+}
+
+// serveBegun hands a request that begin counted to the transport.
+func (s *session) serveBegun(w http.ResponseWriter, r *http.Request, body []byte) {
 	if body != nil {
 		r.Body = io.NopCloser(bytes.NewReader(body))
 	}
@@ -245,14 +307,17 @@ func (s *session) end() {
 }
 
 // expire ends the Session if it has gone the expiry with no request and no
-// open stream. A request in progress postpones it to that request's end.
+// open stream. A request in progress postpones it to that request's end. The
+// idle check and the close are one step, so a request that begins in between
+// either finds the Session ended (404) or keeps it.
 func (s *session) expire() {
 	s.mu.Lock()
 	idle := s.openRequests == 0
+	ending := idle && s.closeLocked()
 	s.mu.Unlock()
-	if idle {
+	if ending {
 		s.route.log.Info("session expired", "session", s.id)
-		s.close()
+		s.teardown()
 	}
 }
 
@@ -260,15 +325,27 @@ func (s *session) expire() {
 // client cancel is, and its subscriptions go (multiplex.go).
 func (s *session) close() {
 	s.mu.Lock()
+	ending := s.closeLocked()
+	s.mu.Unlock()
+	if ending {
+		s.teardown()
+	}
+}
+
+// closeLocked marks the Session ended, false if it already was. s.mu is held.
+func (s *session) closeLocked() bool {
 	if s.closed {
-		s.mu.Unlock()
-		return
+		return false
 	}
 	s.closed = true
 	if s.timer != nil {
 		s.timer.Stop()
 	}
-	s.mu.Unlock()
+	return true
+}
+
+// teardown is the rest of close, once, after closeLocked.
+func (s *session) teardown() {
 	s.cancel()
 	_ = s.conn.Close()
 	s.route.mu.Lock()
@@ -335,10 +412,11 @@ func (s *session) readLoop() {
 		case !req.IsCall():
 			s.route.clientNotification(s, req)
 		case req.Method == methodInitialize:
-			// The entry was settled when the Session was minted; answer it
-			// as it stands, with no wait and no Backend.
+			// Answered with the result the Session was minted from, with no
+			// wait and no Backend: a Refresh since may have changed the
+			// entry, but the version this Session checks is that one's.
 			s.recordCapabilities(req.Params)
-			s.reply(&jsonrpc.Response{ID: req.ID, Result: s.route.cache.current().Initialize})
+			s.reply(&jsonrpc.Response{ID: req.ID, Result: s.init})
 		case req.Method == "ping":
 			s.reply(&jsonrpc.Response{ID: req.ID, Result: json.RawMessage(`{}`)})
 		case isCachedList(req.Method) && !hasCursor(req.Params):
@@ -417,19 +495,42 @@ func mediaType(v string) string {
 }
 
 // accepts reports whether Accept headers allow application/json and
-// text/event-stream (a wildcard allows both).
+// text/event-stream (a wildcard allows both). A media range with q=0 refuses
+// its type, and a type named outright overrides the wildcard.
 func accepts(values []string) (jsonOK, streamOK bool) {
+	var jsonQ, streamQ, wildQ *bool // nil: not named
 	for _, v := range values {
 		for _, tok := range strings.Split(v, ",") {
+			ok := acceptable(tok)
 			switch mediaType(tok) {
 			case "application/json":
-				jsonOK = true
+				jsonQ = &ok
 			case "text/event-stream":
-				streamOK = true
+				streamQ = &ok
 			case "*/*":
-				jsonOK, streamOK = true, true
+				wildQ = &ok
 			}
 		}
 	}
-	return jsonOK, streamOK
+	allowed := func(named *bool) bool {
+		if named != nil {
+			return *named
+		}
+		return wildQ != nil && *wildQ
+	}
+	return allowed(jsonQ), allowed(streamQ)
+}
+
+// acceptable reports whether one Accept media range has a non-zero quality.
+func acceptable(mediaRange string) bool {
+	_, params, err := mime.ParseMediaType(mediaRange)
+	if err != nil {
+		return true // unreadable params: judge by the type alone, as before
+	}
+	q, ok := params["q"]
+	if !ok {
+		return true
+	}
+	f, err := strconv.ParseFloat(q, 64)
+	return err != nil || f > 0
 }

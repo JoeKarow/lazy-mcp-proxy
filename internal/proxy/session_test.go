@@ -3,6 +3,7 @@ package proxy_test
 import (
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -125,6 +126,15 @@ func TestRequestChecks(t *testing.T) {
 	if r := h.raw(http.MethodPost, "echo", map[string]string{"Accept": "application/json"}, initializeBody); r.Status != http.StatusBadRequest {
 		t.Errorf("Accept without text/event-stream = %d, want 400", r.Status)
 	}
+	if r := h.raw(http.MethodPost, "echo", map[string]string{"Accept": "application/json, text/event-stream;q=0"}, initializeBody); r.Status != http.StatusBadRequest {
+		t.Errorf("Accept refusing text/event-stream with q=0 = %d, want 400", r.Status)
+	}
+	if r := h.raw(http.MethodPost, "echo", map[string]string{"Accept": "*/*;q=0.0, application/json"}, initializeBody); r.Status != http.StatusBadRequest {
+		t.Errorf("Accept refusing the wildcard with q=0.0 = %d, want 400", r.Status)
+	}
+	if r := h.raw(http.MethodPost, "echo", map[string]string{"Accept": "application/json;q=0.5, text/event-stream; q=1"}, initializeBody); r.Status != http.StatusOK {
+		t.Errorf("Accept with non-zero q values = %d, want 200", r.Status)
+	}
 	if r := h.raw(http.MethodGet, "echo", map[string]string{"Accept": "application/json"}, ""); r.Status != http.StatusBadRequest {
 		t.Errorf("GET without text/event-stream = %d, want 400", r.Status)
 	}
@@ -134,6 +144,32 @@ func TestRequestChecks(t *testing.T) {
 	}
 	if r := h.raw(http.MethodPost, "echo", map[string]string{"Mcp-Session-Id": id, "Mcp-Protocol-Version": backend.ProtocolVersion}, callCountBody); r.Message["result"] == nil {
 		t.Errorf("the Backend's version must be accepted: %q", r.Body)
+	}
+}
+
+// An initialize without its required params mints no Session and starts no
+// Backend: it is -32602.
+func TestInitializeWithBadParamsIsInvalidParams(t *testing.T) {
+	t.Parallel()
+	h := startProxy(t, map[string]fakeSpec{"echo": {}})
+	for name, params := range map[string]string{
+		"no params":                `null`,
+		"params not an object":     `[]`,
+		"no protocolVersion":       `{"capabilities":{},"clientInfo":{"name":"c","version":"0"}}`,
+		"protocolVersion a number": `{"protocolVersion":1,"capabilities":{},"clientInfo":{"name":"c","version":"0"}}`,
+		"no capabilities":          `{"protocolVersion":"2025-11-25","clientInfo":{"name":"c","version":"0"}}`,
+		"capabilities not object":  `{"protocolVersion":"2025-11-25","capabilities":"x","clientInfo":{"name":"c","version":"0"}}`,
+		"no clientInfo":            `{"protocolVersion":"2025-11-25","capabilities":{}}`,
+		"clientInfo without name":  `{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"version":"0"}}`,
+	} {
+		body := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":` + params + `}`
+		r := h.raw(http.MethodPost, "echo", nil, body)
+		if r.RPCError() != -32602 || r.Header.Get("Mcp-Session-Id") != "" {
+			t.Errorf("%s: %d code %d session %q (%q), want -32602 and no Session", name, r.Status, r.RPCError(), r.Header.Get("Mcp-Session-Id"), r.Body)
+		}
+	}
+	if len(h.Starts("echo")) != 0 {
+		t.Error("a bad initialize must not start a Backend")
 	}
 }
 
@@ -156,6 +192,42 @@ func TestSessionExpiryEndsTheSession(t *testing.T) {
 	h.waitLog("session expired") // not a probe: any request would reset the expiry
 	if r := h.raw(http.MethodPost, "echo", sid(id), callCountBody); r.Status != http.StatusNotFound || r.RPCError() != -32001 {
 		t.Errorf("after expiry: %d code %d, want 404 and -32001", r.Status, r.RPCError())
+	}
+}
+
+// A POST whose body is still arriving is activity: the Session does not
+// expire under it.
+func TestSlowRequestBodyKeepsTheSessionAlive(t *testing.T) {
+	t.Parallel()
+	h := startProxy(t, map[string]fakeSpec{"echo": {}}, func(o *proxy.Options) { o.SessionExpiry = 150 * time.Millisecond })
+	id := h.rawInitialize("echo")
+	pr, pw := io.Pipe()
+	go func() {
+		_, _ = io.WriteString(pw, callCountBody[:10])
+		time.Sleep(450 * time.Millisecond) // three expiries while the body is arriving
+		_, _ = io.WriteString(pw, callCountBody[10:])
+		_ = pw.Close()
+	}()
+	req, err := http.NewRequest(http.MethodPost, h.URL("echo"), pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("Mcp-Session-Id", id)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	resp, err := http.DefaultClient.Do(req.WithContext(ctx))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"result"`) {
+		t.Fatalf("slow POST = %d %q, want a result", resp.StatusCode, body)
+	}
+	if strings.Contains(h.Logs.String(), "session expired") {
+		t.Error("the Session expired while its request body was arriving")
 	}
 }
 

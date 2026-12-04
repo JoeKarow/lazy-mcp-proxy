@@ -2,6 +2,7 @@ package backend
 
 import (
 	"context"
+	"errors"
 	"io"
 	"sync"
 	"sync/atomic"
@@ -29,10 +30,22 @@ type fakeEnv struct {
 	stops    atomic.Int32
 	// stopGate, when non-nil, holds every graceful stop until it is closed.
 	stopGate chan struct{}
+	// launchDelay is how long a launch takes (fake time inside a bubble).
+	launchDelay time.Duration
+	// failLaunch makes launch return an error; dieOnInit makes a process end
+	// when it is sent initialize; mute makes it never answer.
+	failLaunch, dieOnInit, mute atomic.Bool
+	last                        atomic.Pointer[fakeProc]
 }
 
 func (e *fakeEnv) launch() (process, error) {
 	e.launches.Add(1)
+	if e.launchDelay > 0 {
+		time.Sleep(e.launchDelay)
+	}
+	if e.failLaunch.Load() {
+		return nil, errors.New("exec: no such file")
+	}
 	n := e.live.Add(1)
 	for {
 		m := e.maxLive.Load()
@@ -40,11 +53,20 @@ func (e *fakeEnv) launch() (process, error) {
 			break
 		}
 	}
-	return &fakeProc{env: e, out: make(chan jsonrpc.Message, 4), dead: make(chan struct{})}, nil
+	p := &fakeProc{env: e, out: make(chan jsonrpc.Message, 4), dead: make(chan struct{})}
+	e.last.Store(p)
+	return p, nil
 }
 
 func (p *fakeProc) Write(_ context.Context, msg jsonrpc.Message) error {
 	if req, ok := msg.(*jsonrpc.Request); ok && req.Method == "initialize" {
+		if p.env.dieOnInit.Load() {
+			p.end()
+			return nil
+		}
+		if p.env.mute.Load() {
+			return nil
+		}
 		p.out <- &jsonrpc.Response{ID: req.ID, Result: []byte(`{"protocolVersion":"2025-06-18"}`)}
 	}
 	return nil

@@ -3,9 +3,9 @@
 // by the start timeout), Reap when idle, stderr logging and the id counter the
 // router remaps onto (ADR 0001, ADR 0004, ADR 0006).
 //
-// The backoff gate and shared Starts arrive in later slices. The seam for them
-// is ensureLocked: every caller that needs a running Backend goes through it,
-// and it is the only place that launches one.
+// Every caller that needs a running Backend goes through ensureLocked, the
+// only place that launches one: concurrent callers share one Start, and a
+// failed Start opens the backoff gate (ADR 0004).
 package backend
 
 import (
@@ -71,6 +71,10 @@ type Options struct {
 	StartTimeout time.Duration
 	// StopWait overrides DefaultStopWait when non-zero.
 	StopWait time.Duration
+	// BackoffBase and BackoffMax bound the failed-Start gate: base, 2x base,
+	// 4x base ... capped at max. Defaults 1s and 60s.
+	BackoffBase time.Duration
+	BackoffMax  time.Duration
 	// ParentEnv is the environment the Backend's safe set is taken from.
 	// Default os.Environ().
 	ParentEnv []string
@@ -89,8 +93,8 @@ type Options struct {
 	OnExit func(error)
 }
 
-// State is where a Backend is in its lifecycle (ADR 0004). The backoff state
-// arrives with the backoff gate.
+// State is where a Backend is in its lifecycle (ADR 0004). StateBackoff is
+// stopped with the gate open: it is derived by Status, never stored.
 type State int
 
 const (
@@ -98,6 +102,7 @@ const (
 	StateStarting
 	StateRunning
 	StateStopping
+	StateBackoff
 )
 
 func (s State) String() string {
@@ -110,6 +115,8 @@ func (s State) String() string {
 		return "running"
 	case StateStopping:
 		return "stopping"
+	case StateBackoff:
+		return "backoff"
 	}
 	return "unknown"
 }
@@ -133,7 +140,9 @@ type process interface {
 // One mutex covers admission (Ensure, Acquire, Hold) and Reap, so a request
 // either gets the running process before a Reap begins or waits for the old
 // process group to be gone and triggers a fresh Start. A Server never has two
-// Backends.
+// Backends. A Start runs in its own goroutine without the mutex: callers that
+// arrive meanwhile wait for it (each on its own context, none able to cancel
+// it) and share its outcome.
 type Backend struct {
 	opts   Options
 	log    *slog.Logger
@@ -142,8 +151,16 @@ type Backend struct {
 	// launchFn starts the process; tests replace it.
 	launchFn func() (process, error)
 
-	mu         sync.Mutex // guards everything below; held across a Start
+	// Lock-free mirrors for Status; written under mu.
+	stateA  atomic.Int32
+	retryAt atomic.Int64 // unix nanos the gate closes; 0 when it is not open
+	lastErr atomic.Pointer[string]
+
+	mu         sync.Mutex // guards everything below; NOT held across a Start
 	state      State
+	starting   *startRun // set while state is StateStarting
+	fails      int       // consecutive failed Starts: the gate's exponent
+	lastReason string
 	run        process // set while running
 	initResult json.RawMessage
 	holds      int         // In flight items
@@ -169,6 +186,12 @@ func New(opts Options) *Backend {
 	if b.opts.StopWait == 0 {
 		b.opts.StopWait = DefaultStopWait
 	}
+	if b.opts.BackoffBase == 0 {
+		b.opts.BackoffBase = time.Second
+	}
+	if b.opts.BackoffMax == 0 {
+		b.opts.BackoffMax = time.Minute
+	}
 	return b
 }
 
@@ -187,11 +210,42 @@ func (b *Backend) InitializeResult() json.RawMessage {
 	return b.initResult
 }
 
-// State reports the lifecycle state. It waits for a Start in progress.
-func (b *Backend) State() State {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.state
+// Status is a lock-free snapshot of the lifecycle, for /status and for a
+// Resident Server's auto-restart. While State is StateBackoff, LastError is
+// the failed Start's reason and RetryAt is when the gate next closes; a
+// Resident Server waits until RetryAt and then calls Ensure. Both are zero
+// outside backoff.
+type Status struct {
+	State     State
+	LastError string
+	RetryAt   time.Time
+}
+
+// Status reports the lifecycle without taking the Backend's lock, so it
+// answers while a Start is under way.
+func (b *Backend) Status() Status {
+	st := Status{State: State(b.stateA.Load())}
+	if at := b.retryAt.Load(); at != 0 {
+		if t := time.Unix(0, at); time.Now().Before(t) {
+			st.RetryAt = t
+			if reason := b.lastErr.Load(); reason != nil {
+				st.LastError = *reason
+			}
+			if st.State == StateStopped {
+				st.State = StateBackoff
+			}
+		}
+	}
+	return st
+}
+
+// State reports the lifecycle state. It never waits for a Start.
+func (b *Backend) State() State { return b.Status().State }
+
+// setStateLocked changes the state and publishes it for Status.
+func (b *Backend) setStateLocked(s State) {
+	b.state = s
+	b.stateA.Store(int32(s))
 }
 
 // Ensure returns once a Backend process is running, starting one if needed.
@@ -239,8 +293,15 @@ func (b *Backend) holdLocked() func() {
 	}
 }
 
+// startRun is one Start in progress, shared by every caller that needs it.
+// err is set before done closes.
+type startRun struct {
+	done chan struct{}
+	err  error
+}
+
 // ensureLocked is the only launcher. b.mu is held on entry and on return, and
-// released while waiting for a stopping process to finish.
+// released while waiting for a stopping process or a Start to finish.
 func (b *Backend) ensureLocked(ctx context.Context) error {
 	for {
 		if b.closed {
@@ -249,8 +310,14 @@ func (b *Backend) ensureLocked(ctx context.Context) error {
 		switch b.state {
 		case StateRunning:
 			return nil
-		case StateStopping:
-			done := b.stopped
+		case StateStopping, StateStarting:
+			var done <-chan struct{}
+			var run *startRun
+			if b.state == StateStopping {
+				done = b.stopped
+			} else {
+				run, done = b.starting, b.starting.done
+			}
 			b.mu.Unlock()
 			var err error
 			select {
@@ -262,26 +329,84 @@ func (b *Backend) ensureLocked(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
+			if run != nil && run.err != nil {
+				return run.err // share the Start's failure rather than retry it
+			}
 		default: // stopped
-			b.state = StateStarting
-			// The Start outlives the request that asked for it; it is bounded
-			// by the start timeout, not by that request.
-			p, result, err := b.start(context.WithoutCancel(ctx))
-			if err != nil {
-				b.state = StateStopped
+			if err := b.gateErrLocked(); err != nil {
 				return err
 			}
-			b.run, b.initResult, b.state = p, result, StateRunning
-			go b.readLoop(p)
-			if b.opts.OnStart != nil {
-				b.opts.OnStart(result, b.holdLocked())
-			}
-			if b.holds == 0 {
-				b.armLocked() // a Start nobody holds work for still gets the timer
-			}
-			return nil
+			run := &startRun{done: make(chan struct{})}
+			b.starting = run
+			b.setStateLocked(StateStarting)
+			go b.runStart(run)
 		}
 	}
+}
+
+// gateErrLocked is the -32010 for a request that arrives while the backoff
+// gate is open: the last failure's reason, no process.
+func (b *Backend) gateErrLocked() error {
+	at := b.retryAt.Load()
+	if at == 0 || !time.Now().Before(time.Unix(0, at)) {
+		return nil
+	}
+	wait := time.Until(time.Unix(0, at)).Round(time.Millisecond)
+	return &StartError{
+		Code: CodeStartFailed, Server: b.opts.Server.Name,
+		Reason: fmt.Sprintf("%s (backing off, next attempt in %s)", b.lastReason, wait),
+	}
+}
+
+// runStart is the one Start, run off every caller's goroutine and context:
+// it is bounded by the start timeout, not by the request that asked for it.
+func (b *Backend) runStart(run *startRun) {
+	p, result, err := b.start(context.Background())
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	defer close(run.done)
+	b.starting = nil
+	if err == nil && b.closed {
+		p.kill()
+		err = ErrClosed
+	}
+	if err != nil {
+		run.err = err
+		b.setStateLocked(StateStopped)
+		var se *StartError
+		if errors.As(err, &se) {
+			b.openGateLocked(se.Reason)
+		}
+		return
+	}
+	b.fails, b.lastReason = 0, ""
+	b.retryAt.Store(0)
+	b.lastErr.Store(nil)
+	b.run, b.initResult = p, result
+	b.setStateLocked(StateRunning)
+	go b.readLoop(p)
+	if b.opts.OnStart != nil {
+		b.opts.OnStart(result, b.holdLocked())
+	}
+	if b.holds == 0 {
+		b.armLocked() // a Start nobody holds work for still gets the timer
+	}
+}
+
+// openGateLocked records a failed Start: the next attempt waits base, 2x
+// base, 4x base ... up to max, and a success resets it.
+func (b *Backend) openGateLocked(reason string) {
+	delay := b.opts.BackoffMax
+	if b.fails < 32 { // shifting further would overflow
+		if d := b.opts.BackoffBase << b.fails; d > 0 && d < delay {
+			delay = d
+		}
+	}
+	b.fails++
+	b.lastReason = reason
+	b.lastErr.Store(&reason)
+	b.retryAt.Store(time.Now().Add(delay).UnixNano())
+	b.log.Warn("backend start failed", "server", b.opts.Server.Name, "reason", reason, "retry_in", delay)
 }
 
 // armLocked starts the idle timer; disarmLocked cancels it. A timer that has
@@ -320,7 +445,7 @@ func (b *Backend) reap(gen uint64) {
 func (b *Backend) beginStopLocked() process {
 	p := b.run
 	b.run = nil
-	b.state = StateStopping
+	b.setStateLocked(StateStopping)
 	b.stopped = make(chan struct{})
 	b.disarmLocked()
 	return p
@@ -334,7 +459,7 @@ func (b *Backend) finishStop(p process, graceful bool) {
 		p.kill()
 	}
 	b.mu.Lock()
-	b.state = StateStopped
+	b.setStateLocked(StateStopped)
 	close(b.stopped)
 	b.mu.Unlock()
 }
@@ -364,6 +489,11 @@ func (b *Backend) Stop() {
 		b.finishStop(p, true)
 	case StateStopping:
 		done := b.stopped
+		b.mu.Unlock()
+		<-done
+	case StateStarting:
+		// runStart sees closed and kills what it launched.
+		done := b.starting.done
 		b.mu.Unlock()
 		<-done
 	default:

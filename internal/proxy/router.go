@@ -2,7 +2,6 @@ package proxy
 
 import (
 	"context"
-	"encoding/json"
 	"log/slog"
 	"sync"
 	"time"
@@ -83,19 +82,6 @@ func (o routeOutbox) WriteSession(s ledgerSession, msg jsonrpc.Message) error {
 	return s.(*session).write(msg)
 }
 
-// acquire is the one place the router obtains a Backend outside the ledger,
-// starting it if need be, for a cache wait. The hold it returns keeps the
-// Backend up (ADR 0006); the caller releases it. Concurrent callers share one
-// Start and a failed Start's backoff gate (ADR 0004), both inside the Backend.
-func (rt *serverRoute) acquire(ctx context.Context) (release func(), err error) {
-	return rt.backend.Acquire(ctx)
-}
-
-// request is a request of the proxy's own to the running Backend.
-func (rt *serverRoute) request(ctx context.Context, method string, params json.RawMessage) (*jsonrpc.Response, error) {
-	return rt.ledger.Request(ctx, method, params)
-}
-
 // logWire logs one JSON-RPC message in full at DEBUG (issue #10): dir is
 // client->proxy, proxy->client, proxy->backend or backend->proxy, and sid is
 // the Session it belongs to, empty when it belongs to none. Protocol traffic
@@ -142,16 +128,6 @@ func (rt *serverRoute) fromBackend(msg jsonrpc.Message) {
 // backendExited errors every request that was waiting on the dead Backend.
 // Its requests to Sessions are cancelled toward them.
 func (rt *serverRoute) backendExited(error) { rt.ledger.BackendExited() }
-
-// rpcError maps an error from the Backend layer to a JSON-RPC error that
-// names the Server (a StartError already does).
-func (rt *serverRoute) rpcError(err error) *jsonrpc.Error {
-	return backendRPCError(rt.srv.Name, err)
-}
-
-func (rt *serverRoute) rpcErr(code int64, msg string) *jsonrpc.Error {
-	return rpcErrorFor(rt.srv.Name, code, msg)
-}
 
 func (rt *serverRoute) session(id string) *session {
 	rt.mu.Lock()

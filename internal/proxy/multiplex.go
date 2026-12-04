@@ -236,7 +236,7 @@ func (rt *serverRoute) unsubscribeBackend(uri string) {
 	ctx, cancel := context.WithTimeout(rt.ctx, 10*time.Second)
 	defer cancel()
 	params, _ := json.Marshal(map[string]string{"uri": uri})
-	if _, err := rt.request(ctx, methodUnsubscribe, params); err != nil {
+	if _, err := rt.ledger.Request(ctx, methodUnsubscribe, params); err != nil {
 		rt.log.Debug("unsubscribe not sent", "err", err)
 	}
 }
@@ -258,7 +258,7 @@ func (rt *serverRoute) replayAfterStart(ctx context.Context) {
 }
 
 func (rt *serverRoute) replayOne(ctx context.Context, method string, params json.RawMessage) {
-	resp, err := rt.request(ctx, method, params)
+	resp, err := rt.ledger.Request(ctx, method, params)
 	switch {
 	case err != nil:
 		rt.log.Warn("replay after start failed", "method", method, "err", err)

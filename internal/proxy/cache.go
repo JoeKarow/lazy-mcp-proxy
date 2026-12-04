@@ -133,14 +133,14 @@ func (rt *serverRoute) cachedAnswer(ctx context.Context, method string) (result 
 	if rt.initializeStale(e) {
 		startErr = rt.refreshWait(ctx, rt.initializeStale)
 		if e = rt.cache.current(); e == nil {
-			return nil, rt.rpcError(startErr), false // cold fill failed: nothing to serve
+			return nil, backendRPCError(rt.srv.Name, startErr), false // cold fill failed: nothing to serve
 		}
 	}
 	if method == methodInitialize {
 		return e.Initialize, nil, false
 	}
 	if !parseCapabilities(e.Initialize).advertised(capabilityOf(method)) {
-		return nil, rt.rpcErr(jsonrpc.CodeMethodNotFound, "method not found: "+method), false
+		return nil, rpcErrorFor(rt.srv.Name, jsonrpc.CodeMethodNotFound, "method not found: "+method), false
 	}
 	l, ok := e.Lists[method]
 	if l.Uncacheable {
@@ -155,7 +155,7 @@ func (rt *serverRoute) cachedAnswer(ctx context.Context, method string) (result 
 		case ok && l.Uncacheable:
 			return nil, nil, true
 		case !ok && startErr != nil:
-			return nil, rt.rpcError(startErr), false
+			return nil, backendRPCError(rt.srv.Name, startErr), false
 		case !ok:
 			return nil, nil, true // the Backend errored on the list: let it say so
 		}
@@ -167,7 +167,7 @@ func (rt *serverRoute) cachedAnswer(ctx context.Context, method string) (result 
 // returns once a Refresh has had its say on whatever stale says is stale.
 // The error is a failed Start; the caller then falls back to stale values.
 func (rt *serverRoute) refreshWait(ctx context.Context, stale func(*cache.Entry) bool) error {
-	release, err := rt.acquire(ctx)
+	release, err := rt.backend.Acquire(ctx) // concurrent callers share one Start (ADR 0004, 0006)
 	if err != nil {
 		rt.log.Warn("cache refresh could not start the backend", "err", err)
 		return err
@@ -385,7 +385,7 @@ func capabilityOf(method string) string {
 
 // fetchList requests the first page of a list from the Backend.
 func (rt *serverRoute) fetchList(ctx context.Context, method string, now time.Time) (cache.List, error) {
-	resp, err := rt.request(ctx, method, nil)
+	resp, err := rt.ledger.Request(ctx, method, nil)
 	if err != nil {
 		return cache.List{}, err
 	}

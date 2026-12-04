@@ -382,7 +382,7 @@ func (s *session) write(msg jsonrpc.Message) error {
 // writeRPCError writes a plain JSON-RPC error body naming the Server (id null
 // when unknown).
 func (rt *serverRoute) writeRPCError(w http.ResponseWriter, status int, id any, code int64, message string) {
-	body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "error": rt.rpcErr(code, message)})
+	body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "error": rpcErrorFor(rt.srv.Name, code, message)})
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_, _ = w.Write(body)

@@ -200,8 +200,12 @@ func (rt *serverRoute) status(format func(time.Time) string) map[string]any {
 	return out
 }
 
-// close ends every Session and stops the Backend.
+// close shuts the Server down (issue #8): In flight work is errored first,
+// while every Session's connection is still open to carry the reply; then the
+// Sessions end and the Backend stops. The ledger goes before rt.cancel so a
+// request waiting for a Start gets the shutdown error, not the Start's own.
 func (rt *serverRoute) close() {
+	rt.ledger.Shutdown()
 	rt.cancel()
 	rt.mu.Lock()
 	all := make([]*session, 0, len(rt.sessions))

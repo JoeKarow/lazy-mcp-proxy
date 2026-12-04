@@ -108,12 +108,20 @@ func run(ctx context.Context, args []string, stderr io.Writer) error {
 	case <-ctx.Done():
 	}
 	log.Info("shutting down")
+	// One window (issue #8): the listeners close at once, Close errors In flight
+	// work and ends the Sessions (which lets open handlers return) while it stops
+	// every Backend, and Shutdown is cut short at the timeout.
 	shutCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
-	if err := srv.Shutdown(shutCtx); err != nil {
-		_ = srv.Close()
-	}
+	httpDone := make(chan struct{})
+	go func() {
+		defer close(httpDone)
+		if err := srv.Shutdown(shutCtx); err != nil {
+			_ = srv.Close() // also unblocks a Session write stuck on a stalled client
+		}
+	}()
 	p.Close()
+	<-httpDone
 	return nil
 }
 

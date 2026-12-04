@@ -22,6 +22,16 @@ import (
 // the outbox after unlocking, timer callbacks included. It reaches the Backend
 // only through backendPort and the clock, so ledger_test.go needs no process.
 
+// What an In flight request is errored with when its Backend exits and when
+// the proxy shuts down (issue #8). errShutdown is also the cause that ends the
+// ctx of a request waiting for a Backend when Shutdown begins.
+const (
+	reasonBackendExited = "backend exited"
+	reasonShutdown      = "proxy is shutting down"
+)
+
+var errShutdown = errors.New(reasonShutdown)
+
 // codeServerRequestTimeout is the proxy's code for a Backend request to a
 // Session that went unanswered for the server-request timeout.
 const codeServerRequestTimeout = -32012
@@ -120,9 +130,11 @@ type ledger struct {
 	nextSrvID atomic.Int64 // ids of the Backend's requests to Sessions
 
 	mu       sync.Mutex
+	down     bool                             // Shutdown began: Forward refuses
+	waiters  sync.WaitGroup                   // Forwards still waiting for a Backend; Add only while !down
 	calls    map[int64]*sessionCall           // Backend request id -> originator
 	own      map[int64]chan *jsonrpc.Response // Backend request id -> the proxy's own waiter (buffered)
-	waiting  map[callKey]context.CancelFunc
+	waiting  map[callKey]context.CancelCauseFunc
 	tokens   map[string]*sessionCall // remapped progress token -> originator
 	srvCalls map[callKey]*serverCall // Backend requests to Sessions, by Session and id sent
 	srvByID  map[jsonrpc.ID]*serverCall
@@ -133,7 +145,7 @@ func newLedger(cfg ledgerConfig) *ledger {
 		ledgerConfig: cfg,
 		calls:        map[int64]*sessionCall{},
 		own:          map[int64]chan *jsonrpc.Response{},
-		waiting:      map[callKey]context.CancelFunc{},
+		waiting:      map[callKey]context.CancelCauseFunc{},
 		tokens:       map[string]*sessionCall{},
 		srvCalls:     map[callKey]*serverCall{},
 		srvByID:      map[jsonrpc.ID]*serverCall{},
@@ -204,9 +216,13 @@ func (l *ledger) answerBackend(id jsonrpc.ID, result json.RawMessage, rerr error
 // be delivered (cancelled, abandoned, dropped after its grace). It runs after
 // the ledger unlocks and before the Session is answered.
 func (l *ledger) Forward(ctx context.Context, s ledgerSession, req *jsonrpc.Request, done func(*jsonrpc.Response)) {
+	if !l.beginWait() {
+		l.end(&sessionCall{sess: s, clientID: req.ID, release: func() {}, done: done}, l.shutdownReply())
+		return
+	}
 	wait := callKey{s.ID(), req.ID}
 	ctx, cancel := l.register(ctx, wait)
-	defer cancel()
+	defer cancel(nil)
 
 	release, err := l.be.Acquire(ctx)
 	if release == nil {
@@ -221,22 +237,29 @@ func (l *ledger) Forward(ctx context.Context, s ledgerSession, req *jsonrpc.Requ
 
 	l.mu.Lock()
 	delete(l.waiting, wait)
-	abandoned := ctx.Err() != nil // cancelled, or its Session ended
-	if err == nil && !abandoned {
+	abandoned := ctx.Err() != nil // cancelled, or its Session ended, or Shutdown
+	if err == nil && !abandoned && !l.down {
 		l.calls[c.key] = c
 		if token != "" {
 			l.tokens[token] = c
 		}
 	}
+	shutdown := l.down && (!abandoned || errors.Is(context.Cause(ctx), errShutdown))
 	l.mu.Unlock()
-	switch {
-	case abandoned:
-		l.end(c, nil)
-		return
-	case err != nil:
-		l.end(c, &jsonrpc.Response{Error: backendRPCError(l.server, err)})
+	if shutdown || abandoned || err != nil {
+		var resp *jsonrpc.Response // nil when nobody is to be answered
+		switch {
+		case shutdown:
+			resp = l.shutdownReply()
+		case abandoned:
+		default:
+			resp = &jsonrpc.Response{Error: backendRPCError(l.server, err)}
+		}
+		l.end(c, resp)
+		l.waiters.Done() // after the reply: Shutdown returns, and the Sessions close, only then
 		return
 	}
+	l.waiters.Done()
 
 	err = l.out.SendBackend(ctx, s.ID(), &jsonrpc.Request{ID: id, Method: req.Method, Params: params})
 	if err != nil {
@@ -257,17 +280,38 @@ func (l *ledger) Wait(ctx context.Context, s ledgerSession, id jsonrpc.ID) (cont
 		l.mu.Lock()
 		delete(l.waiting, key)
 		l.mu.Unlock()
-		cancel()
+		cancel(nil)
 	}
 }
 
-// register records a request as waiting, so a client cancel ends the ctx.
-func (l *ledger) register(ctx context.Context, key callKey) (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithCancel(ctx)
+// register records a request as waiting, so a client cancel ends the ctx, and
+// so does Shutdown, with errShutdown as the cause (born ended once it began).
+func (l *ledger) register(ctx context.Context, key callKey) (context.Context, context.CancelCauseFunc) {
+	ctx, cancel := context.WithCancelCause(ctx)
 	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.down {
+		cancel(errShutdown)
+		return ctx, cancel
+	}
 	l.waiting[key] = cancel
-	l.mu.Unlock()
 	return ctx, cancel
+}
+
+// beginWait counts a Forward that is about to wait for a Backend, so Shutdown
+// can wait for its answer. False once Shutdown began.
+func (l *ledger) beginWait() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.down {
+		return false
+	}
+	l.waiters.Add(1)
+	return true
+}
+
+func (l *ledger) shutdownReply() *jsonrpc.Response {
+	return &jsonrpc.Response{Error: l.rpcErr(jsonrpc.CodeInternalError, reasonShutdown)}
 }
 
 // end finishes a session call that has left the table (or never entered it):
@@ -382,7 +426,28 @@ func (l *ledger) Request(ctx context.Context, method string, params json.RawMess
 
 // BackendExited errors every request that was waiting on the dead Backend.
 // Its requests to Sessions are cancelled toward them.
-func (l *ledger) BackendExited() {
+func (l *ledger) BackendExited() { l.failInFlight(reasonBackendExited) }
+
+// Shutdown is the ledger's part of the proxy shutting down (issue #8): from
+// here on Forward refuses, every Forward still waiting for a Backend is
+// answered with the shutdown error before Shutdown returns, and everything In
+// flight is errored. The caller closes the Sessions after, so each reply is
+// written while its Session's connection is open.
+func (l *ledger) Shutdown() {
+	l.mu.Lock()
+	l.down = true
+	for _, cancel := range l.waiting {
+		cancel(errShutdown)
+	}
+	l.mu.Unlock()
+	l.waiters.Wait() // a Forward registering after this sees down
+	l.failInFlight(reasonShutdown)
+}
+
+// failInFlight errors everything In flight with reason: the Sessions' requests
+// and the proxy's own get a -32603 naming the Server; the Backend's requests
+// to Sessions are cancelled toward them.
+func (l *ledger) failInFlight(reason string) {
 	l.mu.Lock()
 	calls := l.calls
 	l.calls = map[int64]*sessionCall{}
@@ -392,10 +457,10 @@ func (l *ledger) BackendExited() {
 	srvCalls := l.dropServerCallsLocked(func(*serverCall) bool { return true })
 	l.mu.Unlock()
 	for _, c := range calls {
-		l.end(c, &jsonrpc.Response{Error: l.rpcErr(jsonrpc.CodeInternalError, "backend exited")})
+		l.end(c, &jsonrpc.Response{Error: l.rpcErr(jsonrpc.CodeInternalError, reason)})
 	}
 	for _, o := range own {
-		o <- &jsonrpc.Response{Error: l.rpcErr(jsonrpc.CodeInternalError, "backend exited")}
+		o <- &jsonrpc.Response{Error: l.rpcErr(jsonrpc.CodeInternalError, reason)}
 	}
 	for _, c := range srvCalls {
 		l.finishServerCall(c, nil, true)
@@ -410,7 +475,7 @@ func (l *ledger) BackendExited() {
 func (l *ledger) ClientCancelled(s ledgerSession, id jsonrpc.ID, reason string) {
 	l.mu.Lock()
 	if cancel, ok := l.waiting[callKey{s.ID(), id}]; ok {
-		cancel() // still waiting for a Backend: it is never sent
+		cancel(nil) // still waiting for a Backend: it is never sent
 		l.mu.Unlock()
 		return
 	}

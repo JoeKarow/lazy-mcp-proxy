@@ -1,10 +1,12 @@
 package main_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -51,6 +53,10 @@ func binary(t *testing.T) string {
 }
 
 func TestMain(m *testing.M) {
+	if os.Getenv(fakeBackendEnv) == "1" {
+		runFakeBackend(os.Args[1])
+		return
+	}
 	code := m.Run()
 	if binPath != "" {
 		_ = os.RemoveAll(filepath.Dir(binPath))
@@ -135,6 +141,7 @@ func start(t *testing.T, logLevel, config string) *running {
 		args = append(args, "--log-level", logLevel)
 	}
 	r.cmd = exec.Command(binary(t), args...)
+	r.cmd.Env = append(os.Environ(), "XDG_CACHE_HOME="+t.TempDir(), "HOME="+t.TempDir()) // never the user's cache
 	r.cmd.Stderr = r.stderr
 	if err := r.cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -304,4 +311,186 @@ func TestStartupFailures(t *testing.T) {
 			t.Errorf("stderr should mention %q:\n%s", want, stderr)
 		}
 	}
+}
+
+// fakeBackendEnv makes the test binary a minimal stdio MCP Server instead of
+// running the tests: argv[1] is a log that gets "start <pid> <pgid>" and
+// "running" (a tools/call arrived, which it never answers). It exits on stdin EOF.
+const fakeBackendEnv = "LAZY_MCP_MAIN_FAKE"
+
+func runFakeBackend(logPath string) {
+	logLine := func(s string) {
+		if f, err := os.OpenFile(logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
+			_, _ = f.WriteString(s + "\n")
+			_ = f.Close()
+		}
+	}
+	logLine(fmt.Sprintf("start %d %d", os.Getpid(), syscall.Getpgrp()))
+	out := json.NewEncoder(os.Stdout)
+	sc := bufio.NewScanner(os.Stdin)
+	for sc.Scan() {
+		var m struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		if json.Unmarshal(sc.Bytes(), &m) != nil || m.ID == nil {
+			continue // a notification
+		}
+		var result any = map[string]any{}
+		switch m.Method {
+		case "initialize":
+			result = map[string]any{
+				"protocolVersion": "2025-06-18",
+				"capabilities":    map[string]any{"tools": map[string]any{}},
+				"serverInfo":      map[string]any{"name": "fake", "version": "0"},
+			}
+		case "tools/list":
+			result = map[string]any{"tools": []any{}}
+		case "tools/call":
+			logLine("running")
+			continue
+		}
+		_ = out.Encode(map[string]any{"jsonrpc": "2.0", "id": m.ID, "result": result})
+	}
+	if err := sc.Err(); err != nil {
+		logLine("stdin: " + err.Error())
+	}
+}
+
+// shutdownWindow mirrors main's shutdownTimeout.
+const shutdownWindow = 5 * time.Second
+
+// Proxy shutdown (issue #8): one window, not two in a row. With a Session's
+// GET stream open and a call In flight, SIGTERM errors the call, ends the
+// stream, stops the Backend and exits well inside it.
+func TestSIGTERMWithAStreamAndACallInFlightExitsQuickly(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	pidlog := filepath.Join(dir, "backend.log")
+	cfg, err := json.Marshal(map[string]any{"mcpServers": map[string]any{"s": map[string]any{
+		"command": os.Args[0], "args": []string{pidlog}, "env": map[string]string{fakeBackendEnv: "1"},
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := start(t, "", writeConfig(t, string(cfg)))
+	client := &http.Client{}
+	post := func(sid, body string) (*http.Response, error) {
+		req, err := http.NewRequest(http.MethodPost, r.url("/servers/s/mcp"), strings.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		if sid != "" {
+			req.Header.Set("Mcp-Session-Id", sid)
+		}
+		return client.Do(req)
+	}
+
+	resp, err := post("", `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	sid := resp.Header.Get("Mcp-Session-Id")
+	if sid == "" {
+		t.Fatalf("initialize gave no Session; status %d", resp.StatusCode)
+	}
+
+	streamEnded := make(chan struct{})
+	go func() { // the Session's GET stream
+		defer close(streamEnded)
+		req, _ := http.NewRequest(http.MethodGet, r.url("/servers/s/mcp"), nil)
+		req.Header.Set("Accept", "text/event-stream")
+		req.Header.Set("Mcp-Session-Id", sid)
+		if resp, err := client.Do(req); err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+		}
+	}()
+	called := make(chan string, 1)
+	go func() {
+		resp, err := post(sid, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"hang","arguments":{}}}`)
+		if err != nil {
+			called <- "transport error: " + err.Error()
+			return
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		called <- string(body)
+	}()
+
+	var pgid int
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		data, _ := os.ReadFile(pidlog)
+		log := string(data)
+		if strings.Contains(log, "running") {
+			if _, err := fmt.Sscanf(log, "start %d %d", new(int), &pgid); err != nil {
+				t.Fatalf("pid log %q: %v", log, err)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the call never reached the Backend; pid log %q", log)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	for { // the GET stream is open once /status counts it
+		resp, err := http.Get(r.url("/status"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var st struct {
+			Active int `json:"active_sse_connections"`
+		}
+		err = json.NewDecoder(resp.Body).Decode(&st)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Active >= 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the GET stream never opened")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	began := time.Now()
+	if err := r.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-r.done:
+		if err != nil {
+			t.Errorf("SIGTERM exit: %v\nstderr:\n%s", err, r.stderr.String())
+		}
+	case <-time.After(2 * shutdownWindow):
+		t.Fatalf("did not exit within two shutdown windows; stderr:\n%s", r.stderr.String())
+	}
+	t.Logf("SIGTERM to exit: %v", time.Since(began))
+	if took, limit := time.Since(began), shutdownWindow-2*time.Second; took > limit {
+		t.Errorf("SIGTERM to exit took %v, want under %v (one window, not two in a row)", took, limit)
+	}
+
+	select {
+	case body := <-called:
+		if !strings.Contains(body, "-32603") || !strings.Contains(body, "proxy is shutting down") {
+			t.Errorf("the In flight call got %q, want a -32603 saying the proxy is shutting down", body)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("the In flight call never ended")
+	}
+	<-streamEnded
+	for time.Now().Before(deadline.Add(10 * time.Second)) {
+		if syscall.Kill(-pgid, 0) == syscall.ESRCH {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("the Backend's process group %d outlived the proxy", pgid)
 }

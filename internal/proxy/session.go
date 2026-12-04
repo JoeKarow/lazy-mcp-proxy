@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -115,6 +116,10 @@ func (rt *serverRoute) postWithoutSession(w http.ResponseWriter, r *http.Request
 		return
 	}
 	s, err := rt.newSession(result)
+	if errors.Is(err, errShutdown) {
+		rt.writeRPCError(w, http.StatusServiceUnavailable, req.ID.Raw(), jsonrpc.CodeInternalError, err.Error())
+		return
+	}
 	if err != nil {
 		rt.writeRPCError(w, http.StatusInternalServerError, req.ID.Raw(), jsonrpc.CodeInternalError, err.Error())
 		return
@@ -187,6 +192,12 @@ func (rt *serverRoute) newSession(initResult json.RawMessage) (*session, error) 
 		return nil, err
 	}
 	rt.mu.Lock()
+	if rt.ctx.Err() != nil { // close began: its sweep of the Sessions may have passed
+		rt.mu.Unlock()
+		_ = s.conn.Close()
+		s.cancel()
+		return nil, errShutdown
+	}
 	rt.sessions[s.id] = s
 	rt.mu.Unlock()
 	s.mu.Lock()

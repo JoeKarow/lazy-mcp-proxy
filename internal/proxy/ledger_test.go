@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -886,6 +887,76 @@ func TestLedgerCrashDrainsEverything(t *testing.T) {
 	e.wantHolds(0)
 	if e.clk.pending() != 0 {
 		t.Fatalf("%d timers left running after a crash", e.clk.pending())
+	}
+}
+
+// --- shutdown ---------------------------------------------------------------------
+
+// wantShutdownReply fails unless got is one -32603 for client id n that says the
+// proxy is shutting down.
+func wantShutdownReply(t *testing.T, got []*jsonrpc.Response, n int) {
+	t.Helper()
+	if len(got) != 1 || got[0].ID != cid(n) || errCode(t, got[0].Error) != jsonrpc.CodeInternalError ||
+		!strings.Contains(got[0].Error.Error(), "proxy is shutting down") {
+		t.Fatalf("got %+v, want one -32603 for id %d saying the proxy is shutting down", got, n)
+	}
+}
+
+func TestLedgerShutdownErrorsEverythingInFlight(t *testing.T) {
+	e := newLedgerEnv(t)
+	a, b := newSess("a"), newSess("b")
+	_, da := e.call(a, 1, "")
+	_, db := e.call(b, 1, "")
+	ownDone := make(chan *jsonrpc.Response, 1)
+	go func() {
+		resp, _ := e.l.Request(context.Background(), "tools/list", nil)
+		ownDone <- resp
+	}()
+	for len(e.out.backendRequests("tools/list")) == 0 {
+		time.Sleep(time.Millisecond)
+	}
+
+	e.l.Shutdown()
+
+	wantShutdownReply(t, e.out.sessionResponses(a), 1)
+	wantShutdownReply(t, e.out.sessionResponses(b), 1)
+	if da.count() != 1 || db.count() != 1 {
+		t.Fatalf("done hooks: a=%d b=%d", da.count(), db.count())
+	}
+	if resp := <-ownDone; resp.Error == nil || !strings.Contains(resp.Error.Error(), "proxy is shutting down") {
+		t.Fatalf("own request got %+v", resp)
+	}
+	e.wantHolds(0)
+}
+
+// A request still waiting for a Backend is answered before Shutdown returns
+// (the caller closes the Sessions right after), and later ones are refused.
+func TestLedgerShutdownAnswersAWaitingRequestAndRefusesLaterOnes(t *testing.T) {
+	e := newLedgerEnv(t)
+	e.be.gate = make(chan struct{}) // Acquire waits for a Start that never ends
+	e.be.acquiring = make(chan struct{}, 2)
+	s := newSess("a")
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		e.l.Forward(context.Background(), s, &jsonrpc.Request{ID: cid(1), Method: "tools/call"}, nil)
+	}()
+	<-e.be.acquiring
+
+	e.l.Shutdown()
+
+	wantShutdownReply(t, e.out.sessionResponses(s), 1) // already written when Shutdown returns
+	<-finished
+	e.l.Forward(context.Background(), s, &jsonrpc.Request{ID: cid(2), Method: "tools/call"}, nil)
+	if got := e.out.sessionResponses(s); len(got) != 2 || got[1].ID != cid(2) || got[1].Error == nil {
+		t.Fatalf("a request after Shutdown got %+v, want an error", got)
+	}
+	if len(e.out.backendRequests("tools/call")) != 0 || len(e.be.acquiring) != 0 {
+		t.Fatal("a request reached the Backend during shutdown")
+	}
+	e.wantHolds(0)
+	if len(e.l.waiting) != 0 {
+		t.Fatal("a waiting request stayed registered")
 	}
 }
 

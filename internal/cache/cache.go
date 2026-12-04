@@ -76,16 +76,51 @@ func Open(dir string, log *slog.Logger) (*Store, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	s := &Store{dir: dir, log: log}
-	salt, err := os.ReadFile(filepath.Join(dir, saltFile))
-	if err != nil || len(salt) != saltBytes {
-		salt = []byte(rand.Text() + rand.Text())[:saltBytes]
-		if err := writeAtomic(dir, saltFile, salt); err != nil {
+	// MkdirAll leaves an existing directory's mode alone; it is ours, so
+	// tighten it.
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return nil, err
+	}
+	salt, err := loadOrCreateSalt(dir)
+	if err != nil {
+		return nil, err
+	}
+	return &Store{dir: dir, salt: salt, log: log}, nil
+}
+
+// loadOrCreateSalt reads the salt, or creates it exclusively (a hard link
+// fails if the file exists) so concurrent first opens all end up with the
+// winner's value. A salt of the wrong length is corrupt and is replaced.
+func loadOrCreateSalt(dir string) ([]byte, error) {
+	path := filepath.Join(dir, saltFile)
+	if salt, err := os.ReadFile(path); err == nil && len(salt) == saltBytes {
+		return salt, nil
+	}
+	f, err := os.CreateTemp(dir, ".tmp-salt-*") // 0600
+	if err != nil {
+		return nil, err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	_, werr := f.WriteString((rand.Text() + rand.Text())[:saltBytes])
+	if cerr := f.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr != nil {
+		return nil, werr
+	}
+	if err := os.Link(tmp, path); err != nil {
+		if !os.IsExist(err) {
+			return nil, err
+		}
+		if salt, err := os.ReadFile(path); err == nil && len(salt) == saltBytes {
+			return salt, nil // a concurrent Open won
+		}
+		if err := os.Rename(tmp, path); err != nil { // corrupt salt: replace
 			return nil, err
 		}
 	}
-	s.salt = salt
-	return s, nil
+	return os.ReadFile(path)
 }
 
 // Key names the Cache entry of a Server launched with protocolVersion offered

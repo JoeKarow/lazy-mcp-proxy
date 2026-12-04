@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -19,9 +20,14 @@ const proto = "2025-06-18"
 
 func server(t *testing.T, name, command string, args []string, env map[string]string) *config.Server {
 	t.Helper()
-	raw, err := json.Marshal(map[string]any{"mcpServers": map[string]any{
-		name: map[string]any{"command": command, "args": args, "env": env},
-	}})
+	entry := map[string]any{"command": command}
+	if args != nil { // config rejects null
+		entry["args"] = args
+	}
+	if env != nil {
+		entry["env"] = env
+	}
+	raw, err := json.Marshal(map[string]any{"mcpServers": map[string]any{name: entry}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,6 +154,51 @@ func TestCorruptEntryCountsAsMissingAndWarnsWithoutSecrets(t *testing.T) {
 	}
 	if got := st.Load("deadbeef", "my-server"); got != nil {
 		t.Error("an absent entry must load as nil")
+	}
+}
+
+func TestConcurrentFirstOpensShareOneSalt(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	srv := server(t, "s", "cmd", nil, nil)
+	const n = 16
+	keys := make([]string, n)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			st, err := cache.Open(dir, slog.New(slog.DiscardHandler))
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			keys[i] = st.Key(srv, proto)
+		}()
+	}
+	close(start)
+	wg.Wait()
+	for i, k := range keys {
+		if k != keys[0] {
+			t.Fatalf("open %d got a different salt than open 0", i)
+		}
+	}
+}
+
+func TestOpenTightensAnExistingDirectory(t *testing.T) {
+	t.Parallel()
+	dir := filepath.Join(t.TempDir(), "lazy-mcp-proxy")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o777); err != nil { // bypass the umask
+		t.Fatal(err)
+	}
+	open(t, dir)
+	if fi, err := os.Stat(dir); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Errorf("dir mode = %v (err %v), want 0700", fi.Mode().Perm(), err)
 	}
 }
 

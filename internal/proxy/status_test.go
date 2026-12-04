@@ -119,7 +119,7 @@ func TestStatusShowsBackoffWithErrorAndRetryAt(t *testing.T) {
 		t.Fatal("retry_at missing")
 	}
 	at, err := time.Parse(time.RFC3339Nano, *st.RetryAt)
-	if err != nil || time.Until(at) < 30*time.Second {
+	if left := time.Until(at); err != nil || left < 30*time.Second || left > time.Minute {
 		t.Errorf("retry_at = %q (%v), want about a minute ahead", *st.RetryAt, err)
 	}
 	if st.Pid != nil {

@@ -79,6 +79,11 @@ type Options struct {
 	// responses, notifications and server-to-client requests. It runs on the
 	// Backend's read loop, so it must not block.
 	OnMessage func(jsonrpc.Message)
+	// OnStart is called under the Backend's lock right after every successful
+	// Start, with the raw initialize result and a hold on the Backend that
+	// the callee must release. It must not block or call back into the
+	// Backend: the router's Refresh runs from it, in its own goroutine.
+	OnStart func(initResult json.RawMessage, release func())
 	// OnExit is called once when a running Backend's process ends without
 	// a Reap or Stop having been asked for it (a crash).
 	OnExit func(error)
@@ -268,6 +273,9 @@ func (b *Backend) ensureLocked(ctx context.Context) error {
 			}
 			b.run, b.initResult, b.state = p, result, StateRunning
 			go b.readLoop(p)
+			if b.opts.OnStart != nil {
+				b.opts.OnStart(result, b.holdLocked())
+			}
 			if b.holds == 0 {
 				b.armLocked() // a Start nobody holds work for still gets the timer
 			}

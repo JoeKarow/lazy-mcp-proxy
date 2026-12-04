@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"encoding/json"
 	"slices"
 	"testing"
@@ -16,7 +17,7 @@ func sorted(s []string) []string {
 
 func TestReplaySubscribeRefcount(t *testing.T) {
 	type step struct {
-		op       string // subscribe, unsubscribe, resolve, remove
+		op       string // subscribe, unsubscribe, withdraw, resolve, remove
 		sid, uri string
 		fail     bool // resolve: the Backend refused
 		// expected
@@ -130,6 +131,57 @@ func TestReplaySubscribeRefcount(t *testing.T) {
 			holders: []string{"a"},
 		},
 		{
+			name: "a withdrawn wait leaves the same Session's other pending subscribe standing",
+			steps: []step{
+				{op: "subscribe", sid: "a", uri: "u", action: subForward},
+				{op: "subscribe", sid: "a", uri: "u", action: subWait},
+				{op: "withdraw", sid: "a", uri: "u", last: false},
+				{op: "resolve", uri: "u", last: false},
+			},
+			holders: []string{"a"},
+		},
+		{
+			name: "a withdrawn wait of a Session with no other request keeps it out",
+			steps: []step{
+				{op: "subscribe", sid: "a", uri: "u", action: subForward},
+				{op: "subscribe", sid: "b", uri: "u", action: subWait},
+				{op: "withdraw", sid: "b", uri: "u", last: false},
+				{op: "resolve", uri: "u"},
+			},
+			holders: []string{"a"},
+		},
+		{
+			name: "a withdrawal after the resolve drops only that request's hold",
+			steps: []step{
+				{op: "subscribe", sid: "a", uri: "u", action: subForward},
+				{op: "subscribe", sid: "a", uri: "u", action: subWait},
+				{op: "resolve", uri: "u"},
+				{op: "withdraw", sid: "a", uri: "u", last: false},
+			},
+			holders: []string{"a"},
+		},
+		{
+			name: "the last withdrawal unsubscribes the Backend",
+			steps: []step{
+				{op: "subscribe", sid: "a", uri: "u", action: subForward},
+				{op: "subscribe", sid: "b", uri: "u", action: subWait},
+				{op: "resolve", uri: "u"},
+				{op: "withdraw", sid: "b", uri: "u", last: false},
+				{op: "unsubscribe", sid: "a", uri: "u", last: true},
+			},
+			holders: nil,
+		},
+		{
+			name: "an unsubscribe drops every hold the Session took",
+			steps: []step{
+				{op: "subscribe", sid: "a", uri: "u", action: subForward},
+				{op: "resolve", uri: "u"},
+				{op: "subscribe", sid: "a", uri: "u", action: subHeld},
+				{op: "unsubscribe", sid: "a", uri: "u", last: true},
+			},
+			holders: nil,
+		},
+		{
 			name: "URIs are independent",
 			steps: []step{
 				{op: "subscribe", sid: "a", uri: "u", action: subForward},
@@ -155,6 +207,10 @@ func TestReplaySubscribeRefcount(t *testing.T) {
 				case "unsubscribe":
 					if got := r.unsubscribe(st.sid, st.uri); got != st.last {
 						t.Fatalf("step %d unsubscribe: last %v, want %v", i, got, st.last)
+					}
+				case "withdraw":
+					if got := r.withdraw(st.sid, st.uri); got != st.last {
+						t.Fatalf("step %d withdraw: last %v, want %v", i, got, st.last)
 					}
 				case "resolve":
 					var rerr error
@@ -182,6 +238,26 @@ func TestReplaySubscribeRefcount(t *testing.T) {
 				t.Fatalf("holders of u: %v, want %v", got, tc.holders)
 			}
 		})
+	}
+}
+
+// A waiter whose ctx ended is not answered even when the outcome is ready at
+// the same moment (a select alone picks either at random).
+func TestReplayAwaitPrefersTheEndedCtx(t *testing.T) {
+	t.Parallel()
+	r := newReplayState()
+	r.subscribe("a", "u")
+	_, p := r.subscribe("b", "u")
+	r.resolve("u", nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for range 100 {
+		if p.await(ctx) {
+			t.Fatal("await answered a waiter whose ctx had ended")
+		}
+	}
+	if !p.await(context.Background()) {
+		t.Fatal("await with a live ctx did not answer")
 	}
 }
 

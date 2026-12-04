@@ -111,6 +111,12 @@ type sessionCall struct {
 
 	cancelled bool        // guarded by ledger.mu while in the table
 	stopGrace func() bool // stops the grace of a cancelled call
+	// sent is set once the request is written to the Backend. A cancel
+	// before that is owed: Forward sends it after the request, with
+	// cancelReason, so the Backend never sees a cancel for an id it does not
+	// know yet. Both guarded by ledger.mu.
+	sent, cancelOwed bool
+	cancelReason     string
 }
 
 // serverCall is a Backend request to a Session, not yet answered. It is In
@@ -266,6 +272,14 @@ func (l *ledger) Forward(ctx context.Context, s ledgerSession, req *jsonrpc.Requ
 		if l.take(c.key) != nil {
 			l.end(c, &jsonrpc.Response{Error: backendRPCError(l.server, err)})
 		}
+		return
+	}
+	l.mu.Lock()
+	c.sent = true
+	owed, reason := c.cancelOwed && l.calls[c.key] == c, c.cancelReason
+	l.mu.Unlock()
+	if owed {
+		l.sendCancel(c, reason)
 	}
 }
 
@@ -490,16 +504,24 @@ func (l *ledger) ClientCancelled(s ledgerSession, id jsonrpc.ID, reason string) 
 		l.mu.Unlock()
 		return // already answered, or never ours (served from the cache)
 	}
-	l.markCancelledLocked(call)
+	sendNow := l.markCancelledLocked(call, reason)
 	l.mu.Unlock()
-	l.sendCancel(call, reason)
+	if sendNow {
+		l.sendCancel(call, reason)
+	}
 	l.settle(s)
 }
 
-// markCancelledLocked starts the grace of a call whose client gave up on it.
-func (l *ledger) markCancelledLocked(c *sessionCall) {
+// markCancelledLocked starts the grace of a call whose client gave up on it
+// and reports whether the cancel can go to the Backend now; if the request is
+// not written yet, Forward sends it after.
+func (l *ledger) markCancelledLocked(c *sessionCall, reason string) (sendNow bool) {
 	c.cancelled = true
 	c.stopGrace = l.after(l.grace, func() { l.graceEnded(c) })
+	if !c.sent {
+		c.cancelOwed, c.cancelReason = true, reason
+	}
+	return c.sent
 }
 
 // graceEnded releases a cancelled request whose Backend never replied.
@@ -537,16 +559,16 @@ func cancelParams(requestID any, reason string) json.RawMessage {
 // still waiting for a Backend sees its ctx end with the Session.)
 func (l *ledger) SessionEnded(s ledgerSession) {
 	l.mu.Lock()
+	const reason = "session ended"
 	var cancelled []*sessionCall
 	for _, c := range l.calls {
-		if c.sess.ID() == s.ID() && !c.cancelled {
-			l.markCancelledLocked(c)
+		if c.sess.ID() == s.ID() && !c.cancelled && l.markCancelledLocked(c, reason) {
 			cancelled = append(cancelled, c)
 		}
 	}
 	l.mu.Unlock()
 	for _, c := range cancelled {
-		l.sendCancel(c, "session ended")
+		l.sendCancel(c, reason)
 	}
 	l.settle(s)
 }
@@ -615,16 +637,22 @@ func (l *ledger) Progress(params json.RawMessage) {
 // --- Backend requests to Sessions -----------------------------------------------
 
 // ServerRequest routes one request the Backend made of its client (ADR 0003).
-// It writes to a Session, so the caller runs it off the Backend's read loop.
-func (l *ledger) ServerRequest(m *jsonrpc.Request) {
+// The caller runs it on the Backend's read loop, in the order of the
+// Backend's messages: the Session is picked and the call registered then, as
+// the In flight table stands when the request arrives, so a later reply that
+// ends the triggering call, or the Backend's exit, finds it registered and
+// ends it. What it returns does the I/O (the write to the Session, or the
+// answer to the Backend), so the caller runs that off the read loop; it sends
+// nothing for a call that ended in between.
+func (l *ledger) ServerRequest(m *jsonrpc.Request) (deliver func()) {
 	if m.Method == "ping" {
-		l.answerBackend(m.ID, json.RawMessage(`{}`), nil)
-		return
+		return func() { l.answerBackend(m.ID, json.RawMessage(`{}`), nil) }
 	}
 	capability, ok := serverRequestCapability[m.Method]
 	if !ok {
-		l.answerBackend(m.ID, nil, l.rpcErr(jsonrpc.CodeMethodNotFound, "method not found: "+m.Method))
-		return
+		return func() {
+			l.answerBackend(m.ID, nil, l.rpcErr(jsonrpc.CodeMethodNotFound, "method not found: "+m.Method))
+		}
 	}
 	// Picking the Session and registering the call are one critical section:
 	// if the call that triggered this request ended in between, settle would
@@ -635,23 +663,33 @@ func (l *ledger) ServerRequest(m *jsonrpc.Request) {
 	if s == nil {
 		l.mu.Unlock()
 		release()
-		l.answerBackend(m.ID, nil, l.rpcErr(jsonrpc.CodeMethodNotFound,
-			fmt.Sprintf("%s needs exactly one Session with a request In flight that advertised %s", m.Method, capability)))
-		return
+		return func() {
+			l.answerBackend(m.ID, nil, l.rpcErr(jsonrpc.CodeMethodNotFound,
+				fmt.Sprintf("%s needs exactly one Session with a request In flight that advertised %s", m.Method, capability)))
+		}
 	}
 	clientID, _ := jsonrpc.MakeID(float64(l.nextSrvID.Add(1)))
 	c := &serverCall{sess: s, backendID: m.ID, clientID: clientID, release: release}
-	l.srvCalls[callKey{s.ID(), clientID}] = c
+	key := callKey{s.ID(), clientID}
+	l.srvCalls[key] = c
 	l.srvByID[m.ID] = c
 	c.stopTimer = l.after(l.srvWait, func() { l.serverCallTimedOut(c) })
 	l.mu.Unlock()
-	if err := l.out.WriteSession(s, &jsonrpc.Request{ID: clientID, Method: m.Method, Params: m.Params}); err != nil {
-		// No GET stream (or the Session just ended): fail fast, and there is
-		// nothing to cancel at the client.
-		l.log.Debug("backend request not delivered", "session", s.ID(), "method", m.Method, "err", err)
-		if l.dropServerCall(c) {
-			l.finishServerCall(c, &jsonrpc.Response{Error: l.rpcErr(jsonrpc.CodeMethodNotFound,
-				m.Method+": the Session has no GET stream to receive it on")}, false)
+	return func() {
+		l.mu.Lock()
+		live := l.srvCalls[key] == c
+		l.mu.Unlock()
+		if !live {
+			return // its call, its Session or its Backend ended first, and that answered it
+		}
+		if err := l.out.WriteSession(s, &jsonrpc.Request{ID: clientID, Method: m.Method, Params: m.Params}); err != nil {
+			// No GET stream (or the Session just ended): fail fast, and there is
+			// nothing to cancel at the client.
+			l.log.Debug("backend request not delivered", "session", s.ID(), "method", m.Method, "err", err)
+			if l.dropServerCall(c) {
+				l.finishServerCall(c, &jsonrpc.Response{Error: l.rpcErr(jsonrpc.CodeMethodNotFound,
+					m.Method+": the Session has no GET stream to receive it on")}, false)
+			}
 		}
 	}
 }

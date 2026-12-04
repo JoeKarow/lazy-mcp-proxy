@@ -528,6 +528,51 @@ func TestCancellingASubscribeThatWaitsOnAPendingOneStopsTheWait(t *testing.T) {
 	}
 }
 
+// The unsubscribe that follows the last holder leaving and a new Session's
+// subscribe to the same URI reach the Backend in an order that leaves it
+// subscribed: the stale unsubscribe never lands after the new subscribe.
+// The two race on purpose, many times; each round uses its own URI.
+func TestUnsubscribeRacingANewSubscribeLeavesTheBackendSubscribed(t *testing.T) {
+	t.Parallel()
+	h := startProxy(t, map[string]fakeSpec{"s": {Args: []string{"--subscribe"}, Idle: "1m"}})
+	a, b := h.Connect("s"), h.Connect("s")
+	ctx := context.Background()
+	const rounds = 30
+	for i := range rounds {
+		uri := fmt.Sprintf("file:///race/%d", i)
+		if err := a.Subscribe(ctx, &mcp.SubscribeParams{URI: uri}); err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); _ = a.Unsubscribe(ctx, &mcp.UnsubscribeParams{URI: uri}) }()
+		go func() {
+			defer wg.Done()
+			if err := b.Subscribe(ctx, &mcp.SubscribeParams{URI: uri}); err != nil {
+				t.Error(err)
+			}
+		}()
+		wg.Wait()
+	}
+	time.Sleep(200 * time.Millisecond) // a stray unsubscribe, if any, lands
+	data, err := os.ReadFile(h.pidLogPath("s"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := map[string]string{} // URI -> the last of subscribe/unsubscribe the Backend saw
+	for _, line := range strings.Split(string(data), "\n") {
+		if f := strings.Fields(line); len(f) == 3 && (f[0] == "subscribe" || f[0] == "unsubscribe") {
+			last[f[2]] = f[0]
+		}
+	}
+	for i := range rounds {
+		uri := fmt.Sprintf("file:///race/%d", i)
+		if last[uri] != "subscribe" {
+			t.Errorf("%s: the Backend's last word was %q while Session b holds it", uri, last[uri])
+		}
+	}
+}
+
 func TestResourceUpdatedGoesToSubscribersAndEndingASessionUnsubscribes(t *testing.T) {
 	t.Parallel()
 	const uri = "file:///watched"

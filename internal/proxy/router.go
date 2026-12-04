@@ -26,6 +26,8 @@ type serverRoute struct {
 
 	ledger *ledger      // what is In flight
 	replay *replayState // logging level and resource subscriptions, restored on Start
+	// uriLocks orders the Backend subscribe and unsubscribe of each URI (multiplex.go).
+	uriLocks uriLocks
 
 	mu       sync.Mutex // guards sessions only
 	sessions map[string]*session
@@ -80,10 +82,12 @@ func newServerRoute(p *Proxy, srv *config.Server) *serverRoute {
 }
 
 // routeBackend is the cache keeper's Backend port: the Backend's Acquire and
-// the ledger's Request.
+// Hold, and the ledger's Request.
 type routeBackend struct{ rt *serverRoute }
 
 func (b routeBackend) Acquire(ctx context.Context) (func(), error) { return b.rt.backend.Acquire(ctx) }
+
+func (b routeBackend) Hold() func() { return b.rt.backend.Hold() }
 
 func (b routeBackend) Request(ctx context.Context, method string, params json.RawMessage) (*jsonrpc.Response, error) {
 	return b.rt.ledger.Request(ctx, method, params)
@@ -154,7 +158,11 @@ func (rt *serverRoute) fromBackend(msg jsonrpc.Message) {
 	case *jsonrpc.Request:
 		rt.logWire("backend->proxy", "", m)
 		if m.IsCall() {
-			go rt.ledger.ServerRequest(m) // it writes to a Session: not on the read loop
+			// The Session is picked here, in the Backend's order of messages
+			// (so before any later reply ends the call that triggered it);
+			// the writes go off the read loop.
+			deliver := rt.ledger.ServerRequest(m)
+			go deliver()
 			return
 		}
 		rt.backendNotification(m)

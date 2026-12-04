@@ -127,6 +127,7 @@ type fakeOutbox struct {
 	sendErr  error
 	writeErr map[string]error // by Session id
 	events   []string
+	onSend   func(msg jsonrpc.Message) // runs in SendBackend before the message is recorded (sent)
 }
 
 func (o *fakeOutbox) checkUnlocked() {
@@ -142,6 +143,12 @@ func (o *fakeOutbox) checkUnlocked() {
 
 func (o *fakeOutbox) SendBackend(_ context.Context, sid string, msg jsonrpc.Message) error {
 	o.checkUnlocked()
+	o.mu.Lock()
+	hook := o.onSend
+	o.mu.Unlock()
+	if hook != nil {
+		hook(msg)
+	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.sendErr != nil {
@@ -356,6 +363,12 @@ func (e *ledgerEnv) answer(key int64, result string) {
 
 func (e *ledgerEnv) crash() { e.l.BackendExited() }
 
+// waitSent waits, bounded, until a request with method has gone to the Backend.
+func (e *ledgerEnv) waitSent(method string) {
+	e.t.Helper()
+	waitFor(e.t, method+" sent to the Backend", func() bool { return len(e.out.backendRequests(method)) > 0 })
+}
+
 func errCode(t *testing.T, err error) int64 {
 	t.Helper()
 	var je *jsonrpc.Error
@@ -376,7 +389,7 @@ func (e *ledgerEnv) wantHolds(n int) {
 // Backend's own goroutine, and returns the Backend id it used.
 func (e *ledgerEnv) serverRequest(n int, method string) jsonrpc.ID {
 	id := cid(1000 + n)
-	e.l.ServerRequest(&jsonrpc.Request{ID: id, Method: method, Params: json.RawMessage(`{}`)})
+	e.l.ServerRequest(&jsonrpc.Request{ID: id, Method: method, Params: json.RawMessage(`{}`)})()
 	return id
 }
 
@@ -477,7 +490,7 @@ func TestLedgerServerRequestTargeting(t *testing.T) {
 
 func TestLedgerPingIsAnsweredAtOnce(t *testing.T) {
 	e := newLedgerEnv(t)
-	e.l.ServerRequest(&jsonrpc.Request{ID: cid(9), Method: "ping"})
+	e.l.ServerRequest(&jsonrpc.Request{ID: cid(9), Method: "ping"})()
 	if a := e.out.backendAnswers(); len(a) != 1 || string(a[0].Result) != `{}` {
 		t.Fatalf("ping answers: %+v", a)
 	}
@@ -788,6 +801,48 @@ func TestLedgerCancelBeforeSend(t *testing.T) {
 	}
 }
 
+// A cancel that arrives after a request is registered In flight but before it
+// is written goes to the Backend only after the request: one sent first
+// would name an id the Backend has not seen, and the call would run on.
+// The same holds for a Session that ends in that window.
+func TestLedgerCancelBetweenRegisterAndWriteFollowsTheRequest(t *testing.T) {
+	t.Parallel()
+	for name, cancel := range map[string]func(e *ledgerEnv, s *fakeSession){
+		"client cancel": func(e *ledgerEnv, s *fakeSession) { e.l.ClientCancelled(s, cid(1), "") },
+		"Session ended": func(e *ledgerEnv, s *fakeSession) { e.l.SessionEnded(s) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := newLedgerEnv(t)
+			s := newSess("a")
+			var once sync.Once
+			e.out.onSend = func(msg jsonrpc.Message) {
+				if r, ok := msg.(*jsonrpc.Request); ok && r.Method == "tools/call" {
+					once.Do(func() { cancel(e, s) })
+				}
+			}
+			key, _ := e.call(s, 1, "")
+			var order []string
+			e.out.mu.Lock()
+			for _, m := range e.out.toBack {
+				order = append(order, m.msg.(*jsonrpc.Request).Method)
+			}
+			e.out.mu.Unlock()
+			if strings.Join(order, " ") != "tools/call "+methodCancelled {
+				t.Fatalf("the Backend got %v, want the request, then its cancel", order)
+			}
+			var p struct {
+				RequestID int64 `json:"requestId"`
+			}
+			_ = json.Unmarshal(e.out.backendRequests(methodCancelled)[0].msg.(*jsonrpc.Request).Params, &p)
+			if p.RequestID != key {
+				t.Fatalf("cancel names %d, want %d", p.RequestID, key)
+			}
+			e.wantHolds(1) // In flight for the grace
+		})
+	}
+}
+
 func TestLedgerRootsChangedGoesOnlyFromTheSessionARootsRequestWouldGoTo(t *testing.T) {
 	e := newLedgerEnv(t)
 	a, b := newSess("a", "roots"), newSess("b", "roots")
@@ -862,9 +917,7 @@ func TestLedgerCrashDrainsEverything(t *testing.T) {
 		}
 		ownDone <- resp
 	}()
-	for len(e.out.backendRequests("tools/list")) == 0 {
-		time.Sleep(time.Millisecond)
-	}
+	e.waitSent("tools/list")
 
 	e.crash()
 
@@ -912,9 +965,7 @@ func TestLedgerShutdownErrorsEverythingInFlight(t *testing.T) {
 		resp, _ := e.l.Request(context.Background(), "tools/list", nil)
 		ownDone <- resp
 	}()
-	for len(e.out.backendRequests("tools/list")) == 0 {
-		time.Sleep(time.Millisecond)
-	}
+	e.waitSent("tools/list")
 
 	e.l.Shutdown()
 
@@ -969,9 +1020,7 @@ func TestLedgerOwnRequestHoldsAndReleases(t *testing.T) {
 			defer close(finished)
 			_, _ = e.l.Request(ctx, "tools/list", nil)
 		}()
-		for len(e.out.backendRequests("tools/list")) == 0 {
-			time.Sleep(time.Millisecond)
-		}
+		e.waitSent("tools/list")
 		return finished
 	}
 
@@ -1107,6 +1156,57 @@ func TestLedgerProgressRacesWithCancel(t *testing.T) {
 		}()
 		wg.Wait()
 	}
+}
+
+// The Session a Backend request goes to is the sole one In flight when the
+// request arrives, not when its delivery gets to run: if the call that
+// triggered it ends first and another Session's call begins, the request is
+// errored, never sent to the newcomer.
+func TestLedgerServerRequestTargetIsFixedOnArrival(t *testing.T) {
+	t.Parallel()
+	e := newLedgerEnv(t)
+	a, b := newSess("a", "roots"), newSess("b", "roots")
+	key, _ := e.call(a, 1, "")
+	id := cid(1001)
+	deliver := e.l.ServerRequest(&jsonrpc.Request{ID: id, Method: "roots/list", Params: json.RawMessage(`{}`)})
+	e.answer(key, `{}`) // a's call ends before the delivery runs
+	e.call(b, 1, "")
+	deliver()
+
+	if n := len(e.out.sessionRequests(b, "roots/list")); n != 0 {
+		t.Fatal("the request went to a Session that had nothing In flight when it arrived")
+	}
+	if n := len(e.out.sessionRequests(a, "roots/list")); n != 0 {
+		t.Fatal("the request was delivered after the call that triggered it ended")
+	}
+	ans := e.out.backendAnswers()
+	if len(ans) != 1 || ans[0].ID != id || ans[0].Error == nil {
+		t.Fatalf("Backend answers %+v, want the request errored once", ans)
+	}
+	e.wantHolds(1) // b's call only
+}
+
+// A Backend request read before its process crashed is failed by the crash;
+// delivering it later, after a new Backend has a call In flight, sends nothing.
+func TestLedgerServerRequestOfACrashedBackendIsNotDeliveredAfterARestart(t *testing.T) {
+	t.Parallel()
+	e := newLedgerEnv(t)
+	a, b := newSess("a", "elicitation"), newSess("b", "elicitation")
+	e.call(a, 1, "")
+	deliver := e.l.ServerRequest(&jsonrpc.Request{ID: cid(1001), Method: "elicitation/create", Params: json.RawMessage(`{}`)})
+	e.crash()
+	e.call(b, 1, "") // the restarted Backend's call
+	deliver()
+
+	for _, s := range []*fakeSession{a, b} {
+		if n := len(e.out.sessionRequests(s, "elicitation/create")); n != 0 {
+			t.Fatalf("Session %s got the dead Backend's request", s.id)
+		}
+	}
+	if ans := e.out.backendAnswers(); len(ans) != 0 {
+		t.Fatalf("the new Backend was answered %+v for its predecessor's request", ans)
+	}
+	e.wantHolds(1) // b's call only
 }
 
 // Regression: serverRequest chose its Session and registered the call in two

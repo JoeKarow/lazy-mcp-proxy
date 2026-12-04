@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/JoeKarow/lazy-mcp-proxy/internal/backend"
@@ -73,7 +74,8 @@ func (rt *serverRoute) backendNotification(m *jsonrpc.Request) {
 		}
 	case strings.HasSuffix(m.Method, "/list_changed"):
 		// Never forwarded as is: the proxy refetches the list, and the Sessions
-		// hear of it only if the cache really changed (cache.go).
+		// hear of it only if the cache really changed, or cannot tell (a
+		// paginated list, cache.go).
 		if method, ok := listMethodOf(m.Method); ok {
 			rt.cache.ListChanged(method)
 		}
@@ -161,6 +163,8 @@ func (rt *serverRoute) subscribe(s *session, req *jsonrpc.Request) {
 	}
 	switch action {
 	case subForward:
+		unlock := rt.uriLocks.lock(uri) // no stale unsubscribe goes out between our register and our send
+		defer unlock()
 		rt.ledger.Forward(s.ctx, s, req, func(resp *jsonrpc.Response) {
 			// nil resp: the request was cancelled or abandoned, so those waiting on it fail
 			var rerr error = rpcErrorFor(rt.srv.Name, jsonrpc.CodeInternalError, "the subscribe this one waited for did not complete")
@@ -174,12 +178,10 @@ func (rt *serverRoute) subscribe(s *session, req *jsonrpc.Request) {
 	case subWait:
 		ctx, end := rt.ledger.Wait(s.ctx, s, req.ID)
 		defer end()
-		select {
-		case <-pending.done:
-		case <-ctx.Done():
-			// Cancelled by the client (no reply) or the Session ended: stop
-			// wanting the URI.
-			if rt.replay.unsubscribe(s.id, uri) {
+		if !pending.await(ctx) {
+			// Cancelled by the client (no reply) or the Session ended: this
+			// request stops wanting the URI, resolved or not.
+			if rt.replay.withdraw(s.id, uri) {
 				go rt.unsubscribeBackend(uri)
 			}
 			return
@@ -214,8 +216,17 @@ func (rt *serverRoute) dropSubscriptions(sid string) {
 }
 
 // unsubscribeBackend tells a running Backend to drop a URI. A stopped one
-// has already forgotten it, and this never starts one.
+// has already forgotten it, and this never starts one. It runs off the
+// goroutine that dropped the last holder, so a new subscribe may have come in
+// since: under the URI's lock, a URI wanted again is left subscribed, and a
+// subscribe registered after the check waits for this unsubscribe's answer
+// before it is sent.
 func (rt *serverRoute) unsubscribeBackend(uri string) {
+	unlock := rt.uriLocks.lock(uri)
+	defer unlock()
+	if rt.replay.wanted(uri) {
+		return
+	}
 	if rt.backend.State() != backend.StateRunning {
 		return // nothing to undo, and a Hold would bump last-used for nothing
 	}
@@ -224,6 +235,42 @@ func (rt *serverRoute) unsubscribeBackend(uri string) {
 	params, _ := json.Marshal(map[string]string{"uri": uri})
 	if _, err := rt.ledger.Request(ctx, methodUnsubscribe, params); err != nil {
 		rt.log.Debug("unsubscribe not sent", "err", err)
+	}
+}
+
+// uriLocks serialises the router's subscribe and unsubscribe of one URI to
+// the Backend.
+type uriLocks struct {
+	mu sync.Mutex
+	m  map[string]*uriLock
+}
+
+type uriLock struct {
+	sync.Mutex
+	users int // goroutines holding or waiting for it; it is dropped at zero
+}
+
+// lock takes uri's lock and returns its unlock.
+func (l *uriLocks) lock(uri string) (unlock func()) {
+	l.mu.Lock()
+	if l.m == nil {
+		l.m = map[string]*uriLock{}
+	}
+	ul := l.m[uri]
+	if ul == nil {
+		ul = &uriLock{}
+		l.m[uri] = ul
+	}
+	ul.users++
+	l.mu.Unlock()
+	ul.Lock()
+	return func() {
+		ul.Unlock()
+		l.mu.Lock()
+		if ul.users--; ul.users == 0 {
+			delete(l.m, uri)
+		}
+		l.mu.Unlock()
 	}
 }
 

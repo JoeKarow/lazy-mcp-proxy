@@ -158,6 +158,9 @@ type Backend struct {
 	stateA  atomic.Int32
 	retryAt atomic.Int64 // unix nanos the gate closes; 0 when it is not open
 	lastErr atomic.Pointer[string]
+	pidA    atomic.Int64
+	holdsA  atomic.Int64
+	usedAt  atomic.Int64 // unix nanos a hold was last taken or released; 0 before
 
 	mu         sync.Mutex // guards everything below; NOT held across a Start
 	state      State
@@ -224,16 +227,29 @@ func (b *Backend) InitializeResult() json.RawMessage {
 // the failed Start's reason and RetryAt is when the gate next closes; a
 // Resident Server waits until RetryAt and then calls Ensure. Both are zero
 // outside backoff.
+//
+// PID is the running process's pid, 0 unless State is StateRunning. InFlight is
+// the number of holds out. LastUsed is when a hold was last taken or released
+// (the Backend was last wanted, or last finished work), zero before the first.
 type Status struct {
 	State     State
 	LastError string
 	RetryAt   time.Time
+	PID       int
+	InFlight  int
+	LastUsed  time.Time
 }
 
 // Status reports the lifecycle without taking the Backend's lock, so it
 // answers while a Start is under way.
 func (b *Backend) Status() Status {
-	st := Status{State: State(b.stateA.Load())}
+	st := Status{State: State(b.stateA.Load()), InFlight: int(b.holdsA.Load())}
+	if st.State == StateRunning {
+		st.PID = int(b.pidA.Load())
+	}
+	if at := b.usedAt.Load(); at != 0 {
+		st.LastUsed = time.Unix(0, at)
+	}
 	if at := b.retryAt.Load(); at != 0 {
 		if t := time.Unix(0, at); time.Now().Before(t) {
 			st.RetryAt = t
@@ -288,6 +304,8 @@ func (b *Backend) Hold() (release func()) {
 
 func (b *Backend) holdLocked() func() {
 	b.holds++
+	b.holdsA.Store(int64(b.holds))
+	b.usedAt.Store(time.Now().UnixNano())
 	b.disarmLocked()
 	var once sync.Once
 	return func() {
@@ -295,6 +313,8 @@ func (b *Backend) holdLocked() func() {
 			b.mu.Lock()
 			defer b.mu.Unlock()
 			b.holds--
+			b.holdsA.Store(int64(b.holds))
+			b.usedAt.Store(time.Now().UnixNano())
 			if b.holds == 0 && b.state == StateRunning {
 				b.armLocked()
 			}
@@ -392,6 +412,7 @@ func (b *Backend) runStart(run *startRun) {
 	b.retryAt.Store(0)
 	b.lastErr.Store(nil)
 	b.run, b.initResult = p, result
+	b.pidA.Store(int64(p.pid()))
 	b.setStateLocked(StateRunning)
 	go b.readLoop(p)
 	if b.opts.OnStart != nil {
@@ -454,6 +475,7 @@ func (b *Backend) reap(gen uint64) {
 func (b *Backend) beginStopLocked() process {
 	p := b.run
 	b.run = nil
+	b.pidA.Store(0)
 	b.setStateLocked(StateStopping)
 	b.stopped = make(chan struct{})
 	b.disarmLocked()

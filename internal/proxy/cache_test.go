@@ -211,14 +211,15 @@ func TestExpiredEntryIsServedStaleWhenTheStartFails(t *testing.T) {
 
 func TestChangedArgOrEnvValueIsANewCacheEntry(t *testing.T) {
 	t.Parallel()
-	const secret = "s3cret-value-123"
+	// Plain marker values, not credentials: the test only checks they never reach a cache file.
+	const envValue, changedEnvValue = "env-value-marker-one", "env-value-marker-two"
 	for name, changed := range map[string]fakeSpec{
-		"arg": {Args: []string{"--tools", "1"}, Idle: reapIdle, Env: map[string]string{"API_KEY": secret}},
-		"env": {Idle: reapIdle, Env: map[string]string{"API_KEY": "another-value-456"}},
+		"arg": {Args: []string{"--tools", "1"}, Idle: reapIdle, Env: map[string]string{"PROBE": envValue}},
+		"env": {Idle: reapIdle, Env: map[string]string{"PROBE": changedEnvValue}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
-			first := startProxyIn(t, dir, map[string]fakeSpec{"s": {Idle: reapIdle, Env: map[string]string{"API_KEY": secret}}})
+			first := startProxyIn(t, dir, map[string]fakeSpec{"s": {Idle: reapIdle, Env: map[string]string{"PROBE": envValue}}})
 			fillAndReap(t, first, "s")
 			first.Server.Close()
 			first.Proxy.Close()
@@ -238,7 +239,7 @@ func TestChangedArgOrEnvValueIsANewCacheEntry(t *testing.T) {
 			filepath.Walk(second.CacheDir(), func(path string, info os.FileInfo, _ error) error {
 				if info != nil && !info.IsDir() {
 					data, _ := os.ReadFile(path)
-					if strings.Contains(string(data), secret) || strings.Contains(string(data), "another-value-456") {
+					if strings.Contains(string(data), envValue) || strings.Contains(string(data), changedEnvValue) {
 						t.Errorf("%s contains an env value", filepath.Base(path))
 					}
 				}

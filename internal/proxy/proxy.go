@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/JoeKarow/lazy-mcp-proxy/internal/backend"
 	"github.com/JoeKarow/lazy-mcp-proxy/internal/config"
 )
 
@@ -36,6 +37,9 @@ type Options struct {
 	// 4x base ... capped at max. Defaults 1s and 60s.
 	BackoffBase time.Duration
 	BackoffMax  time.Duration
+	// StopWait is how long a stopping Backend gets after SIGTERM before its
+	// process group is SIGKILLed. Default 5s.
+	StopWait time.Duration
 
 	// Now is the clock. Default time.Now.
 	Now func() time.Time
@@ -47,6 +51,7 @@ type Timing struct {
 	CancelGrace   time.Duration
 	BackoffBase   time.Duration
 	BackoffMax    time.Duration
+	StopWait      time.Duration
 }
 
 // Proxy is the HTTP handler for every configured Server.
@@ -79,6 +84,7 @@ func New(opts Options) (*Proxy, error) {
 			CancelGrace:   orDefault(opts.CancelGrace, 30*time.Second),
 			BackoffBase:   orDefault(opts.BackoffBase, time.Second),
 			BackoffMax:    orDefault(opts.BackoffMax, time.Minute),
+			StopWait:      orDefault(opts.StopWait, backend.DefaultStopWait),
 		},
 	}
 	if p.log == nil {

@@ -206,7 +206,7 @@ func TestStartDelayBeyondTimeoutReturns32011(t *testing.T) {
 // Closing the proxy stops every Backend's whole process group, a spawned
 // grandchild and a SIGTERM-ignoring Backend included.
 func TestCloseStopsTheProcessGroup(t *testing.T) {
-	h := startProxy(t, map[string]fakeSpec{"echo": {Args: []string{"--spawn-child", "--ignore-sigterm"}}})
+	h := startProxy(t, map[string]fakeSpec{"echo": {Args: []string{"--spawn-child", "--ignore-sigterm"}}}, withStopWait(300*time.Millisecond))
 	cs := h.Connect("echo")
 	callText(t, cs, "echo", map[string]any{"text": "up"})
 	starts := h.Starts("echo")

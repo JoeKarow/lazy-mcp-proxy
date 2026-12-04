@@ -104,10 +104,14 @@ func (rt *serverRoute) postWithoutSession(w http.ResponseWriter, r *http.Request
 	}
 	// The Backend answers initialize, so it must be running before there is
 	// a Session to speak for it. A failed Start is the client's initialize error.
-	if err := rt.acquire(r.Context()); err != nil {
+	release, err := rt.acquire(r.Context())
+	if err != nil {
 		writeRPCErrorFor(w, http.StatusOK, req.ID.Raw(), rpcError(err))
 		return
 	}
+	// initialize is answered from the stored result, so nothing stays In
+	// flight on the Backend; the idle timer starts now.
+	release()
 	s, err := rt.newSession()
 	if err != nil {
 		writeRPCError(w, http.StatusInternalServerError, req.ID.Raw(), jsonrpc.CodeInternalError, err.Error())

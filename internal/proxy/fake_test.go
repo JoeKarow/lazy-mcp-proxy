@@ -8,7 +8,7 @@ package proxy_test
 //
 //	--start-delay D    sleep D before serving
 //	--fail-start       exit 1 before serving
-//	--ignore-sigterm   ignore SIGTERM
+//	--ignore-sigterm   ignore SIGTERM and stdin EOF (only SIGKILL stops it)
 //	--spawn-child      start a grandchild in the same process group
 //	--tools N          register N extra tools, tool_1 .. tool_N
 //	--pidlog PATH      append "start <pid> <pgid>" (and "child <pid>")
@@ -154,5 +154,8 @@ func runFake(args []string) {
 
 	if err := srv.Run(context.Background(), &mcp.StdioTransport{}); err != nil {
 		fmt.Fprintln(os.Stderr, "fake: run:", err)
+	}
+	if *ignoreTerm {
+		time.Sleep(time.Hour) // stdin EOF is ignored too: only SIGKILL ends this process
 	}
 }

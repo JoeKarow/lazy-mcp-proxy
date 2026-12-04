@@ -30,6 +30,7 @@ type serverRoute struct {
 type pendingCall struct {
 	sess     *session
 	clientID jsonrpc.ID
+	release  func() // the In flight hold, released when the call is answered
 }
 
 func newServerRoute(p *Proxy, srv *config.Server) *serverRoute {
@@ -46,34 +47,39 @@ func newServerRoute(p *Proxy, srv *config.Server) *serverRoute {
 		Version:   p.version,
 		OnMessage: rt.fromBackend,
 		OnExit:    rt.backendExited,
+		StopWait:  p.timing.StopWait,
 	})
 	return rt
 }
 
 // acquire is the one place the router obtains a Backend for a request,
-// starting it if need be. Holds and Start sharing extend it in later slices.
-func (rt *serverRoute) acquire(ctx context.Context) error {
-	return rt.backend.Ensure(ctx)
+// starting it if need be. The hold it returns keeps the item In flight (ADR
+// 0006): the caller releases it when the Backend has answered. Start sharing
+// extends it in a later slice.
+func (rt *serverRoute) acquire(ctx context.Context) (release func(), err error) {
+	return rt.backend.Acquire(ctx)
 }
 
 // forward sends a Session's request to the Backend under a fresh id and
 // arranges for the answer to find its way back. It runs off the Session's
 // read loop because it may wait for a Start.
 func (rt *serverRoute) forward(s *session, req *jsonrpc.Request) {
-	if err := rt.acquire(s.ctx); err != nil {
+	release, err := rt.acquire(s.ctx)
+	if err != nil {
 		s.reply(&jsonrpc.Response{ID: req.ID, Error: rpcError(err)})
 		return
 	}
 	id := rt.backend.NextID()
 	key := id.Raw().(int64)
 	rt.mu.Lock()
-	rt.pending[key] = pendingCall{sess: s, clientID: req.ID}
+	rt.pending[key] = pendingCall{sess: s, clientID: req.ID, release: release}
 	rt.mu.Unlock()
-	err := rt.backend.Send(s.ctx, &jsonrpc.Request{ID: id, Method: req.Method, Params: req.Params})
+	err = rt.backend.Send(s.ctx, &jsonrpc.Request{ID: id, Method: req.Method, Params: req.Params})
 	if err != nil {
 		rt.mu.Lock()
 		delete(rt.pending, key)
 		rt.mu.Unlock()
+		release()
 		s.reply(&jsonrpc.Response{ID: req.ID, Error: rpcError(err)})
 	}
 }
@@ -94,6 +100,7 @@ func (rt *serverRoute) fromBackend(msg jsonrpc.Message) {
 			rt.log.Debug("response for an unknown request id", "id", key)
 			return
 		}
+		call.release()
 		call.sess.reply(&jsonrpc.Response{ID: call.clientID, Result: m.Result, Error: m.Error})
 	case *jsonrpc.Request:
 		if !m.IsCall() {
@@ -118,6 +125,7 @@ func (rt *serverRoute) backendExited(error) {
 	rt.pending = map[int64]pendingCall{}
 	rt.mu.Unlock()
 	for _, call := range calls {
+		call.release()
 		call.sess.reply(&jsonrpc.Response{
 			ID:    call.clientID,
 			Error: &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: "backend exited"},

@@ -344,6 +344,7 @@ func TestCrashGoesToStoppedAndDoesNotRestartOnItsOwn(t *testing.T) {
 		b.mu.Unlock()
 		p.end() // the process dies under a hold
 		<-exited
+		synctest.Wait() // OnExit runs before the read loop stores stopped
 		if got := b.State(); got != StateStopped {
 			t.Fatalf("state %v after crash, want stopped", got)
 		}

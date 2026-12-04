@@ -114,3 +114,41 @@ func TestResidentLoopEndsWithStop(t *testing.T) {
 		}
 	})
 }
+
+// A Resident that starts cleanly and dies at once restarts on a growing gate,
+// not on the base gate every time; one that stayed up for the max gate starts
+// over from the base.
+func TestResidentCrashLoopBacksOff(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		env := &fakeEnv{}
+		b := newResidentBackend(t, env, time.Second, 8*time.Second)
+		b.RunResident()
+		synctest.Wait()
+		for i, gate := range []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 8 * time.Second} {
+			env.last.Load().end() // crash right after a clean Start
+			synctest.Wait()
+			want := env.launches.Load() + 1
+			time.Sleep(gate - time.Millisecond)
+			synctest.Wait()
+			if env.launches.Load() == want {
+				t.Fatalf("crash %d: restarted before the %v gate", i, gate)
+			}
+			time.Sleep(time.Millisecond)
+			synctest.Wait()
+			if env.launches.Load() != want {
+				t.Fatalf("crash %d: launches = %d after the %v gate, want %d", i, env.launches.Load(), gate, want)
+			}
+		}
+		// Stable for the max gate: the next crash is back on the base gate.
+		time.Sleep(8 * time.Second)
+		env.last.Load().end()
+		synctest.Wait()
+		want := env.launches.Load() + 1
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if env.launches.Load() != want {
+			t.Fatalf("crash after a stable run: launches = %d, want %d on the base gate", env.launches.Load(), want)
+		}
+	})
+}

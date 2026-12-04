@@ -86,10 +86,13 @@ type Options struct {
 	// responses, notifications and server-to-client requests. It runs on the
 	// Backend's read loop, so it must not block.
 	OnMessage func(jsonrpc.Message)
-	// OnStart is called under the Backend's lock right after every successful
-	// Start, with the raw initialize result and a hold on the Backend that
-	// the callee must release. It must not block or call back into the
-	// Backend: the router's Refresh runs from it, in its own goroutine.
+	// OnStart is called after every successful Start, with the raw
+	// initialize result and a hold on the Backend that the callee must
+	// release. It is part of the Start: the Backend is still starting, so no
+	// caller is let through until it returns, and it may Send (the router
+	// replays setLevel and subscriptions from it). It runs without the lock
+	// and must stay short: anything slow belongs in its own goroutine, like
+	// the router's Refresh.
 	OnStart func(initResult json.RawMessage, release func())
 	// OnExit is called once when a running Backend's process ends without
 	// a Reap or Stop having been asked for it (a crash).
@@ -165,7 +168,8 @@ type Backend struct {
 	mu         sync.Mutex // guards everything below; NOT held across a Start
 	state      State
 	starting   *startRun // set while state is StateStarting
-	fails      int       // consecutive failed Starts: the gate's exponent
+	fails      int       // the gate's exponent: failed Starts, and for a Resident also crashes
+	startedAt  time.Time // when the running process finished its Start
 	lastReason string
 	run        process // set while running
 	initResult json.RawMessage
@@ -392,35 +396,63 @@ func (b *Backend) gateErrLocked() error {
 func (b *Backend) runStart(run *startRun) {
 	p, result, err := b.start(context.Background())
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	defer close(run.done)
-	b.starting = nil
 	if err == nil && b.closed {
 		p.kill()
 		err = ErrClosed
 	}
 	if err != nil {
+		b.starting = nil
 		run.err = err
 		b.setStateLocked(StateStopped)
 		var se *StartError
 		if errors.As(err, &se) {
 			b.openGateLocked(se.Reason)
 		}
+		close(run.done)
+		b.mu.Unlock()
 		return
 	}
-	b.fails, b.lastReason = 0, ""
+	if !b.opts.Resident {
+		// A lazy Backend that Starts has earned a fresh gate. A Resident
+		// earns it only by staying up (see readLoop), or a Server that starts
+		// cleanly and dies at once would restart on the base gate forever.
+		b.fails = 0
+	}
+	b.lastReason = ""
+	b.startedAt = time.Now()
 	b.retryAt.Store(0)
 	b.lastErr.Store(nil)
 	b.run, b.initResult = p, result
 	b.pidA.Store(int64(p.pid()))
-	b.setStateLocked(StateRunning)
 	go b.readLoop(p)
+	// The state stays starting while OnStart runs without the lock, so it can
+	// send through the Backend (replay) while every caller still waits.
+	var release func()
 	if b.opts.OnStart != nil {
-		b.opts.OnStart(result, b.holdLocked())
+		release = b.holdLocked()
 	}
-	if b.holds == 0 {
-		b.armLocked() // a Start nobody holds work for still gets the timer
+	b.mu.Unlock()
+	if b.opts.OnStart != nil {
+		b.opts.OnStart(result, release)
 	}
+	b.mu.Lock()
+	b.starting = nil
+	switch {
+	case b.run != p:
+		// The process died during OnStart: readLoop owns the cleanup.
+	case b.closed:
+		b.beginStopLocked()
+		b.mu.Unlock()
+		b.finishStop(p, true) // Stop is waiting on run.done, so it sees the end
+		b.mu.Lock()
+	default:
+		b.setStateLocked(StateRunning)
+		if b.holds == 0 {
+			b.armLocked() // a Start nobody holds work for still gets the timer
+		}
+	}
+	close(run.done)
+	b.mu.Unlock()
 }
 
 // openGateLocked records a failed Start: the next attempt waits base, 2x
@@ -610,25 +642,36 @@ func (b *Backend) readLoop(p process) {
 		b.mu.Unlock()
 		return
 	}
-	// A crash. Kill what is left of the group before a new Start can happen.
+	// A crash. The Backend stays stopping, so no request can Start a new one,
+	// until OnExit has cleared what belonged to this process: otherwise the
+	// cleanup would error the new process's calls.
+	uptime := time.Since(b.startedAt)
 	b.beginStopLocked()
 	b.mu.Unlock()
-	b.finishStop(p, false)
+	p.kill() // what is left of the group, before a new Start can happen
 	b.log.Warn("backend exited", "server", b.opts.Server.Name, "err", err)
-	if b.opts.Resident {
-		// A Resident that dies waits out the gate like a failed Start, so a
-		// Server that crashes on arrival cannot restart in a tight loop.
-		b.mu.Lock()
-		b.openGateLocked(fmt.Sprintf("backend exited: %v", err))
-		crashed := b.crashed
-		b.mu.Unlock()
-		select {
-		case crashed <- struct{}{}:
-		default:
-		}
-	}
 	if b.opts.OnExit != nil {
 		b.opts.OnExit(err)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.opts.Resident {
+		// A Resident that dies waits out the gate like a failed Start, so a
+		// Server that crashes on arrival cannot restart in a tight loop. The
+		// gate grows with each crash and starts over only once the process had
+		// stayed up for as long as the longest gate (ADR 0004).
+		if uptime >= b.opts.BackoffMax {
+			b.fails = 0
+		}
+		b.openGateLocked(fmt.Sprintf("backend exited: %v", err))
+	}
+	b.setStateLocked(StateStopped)
+	close(b.stopped)
+	if b.opts.Resident {
+		select {
+		case b.crashed <- struct{}{}:
+		default:
+		}
 	}
 }
 

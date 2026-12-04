@@ -261,3 +261,36 @@ func TestStopDuringStartLeavesNothingRunning(t *testing.T) {
 		}
 	})
 }
+
+// A crash's OnExit cleanup finishes before a request can Start the next
+// process, so it can only ever touch the dead process's calls.
+func TestOnExitRunsBeforeANewStartCanBegin(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		env := &fakeEnv{}
+		exitGate := make(chan struct{})
+		b := New(Options{
+			Server: &config.Server{Name: "s", Idle: testIdle, StartTimeout: 30 * time.Second},
+			OnExit: func(error) { <-exitGate },
+		})
+		b.launchFn = env.launch
+		t.Cleanup(b.Stop)
+		if err := b.Ensure(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		env.last.Load().end() // crash; OnExit now blocks
+		synctest.Wait()
+		var err error
+		var wg sync.WaitGroup
+		wg.Go(func() { err = b.Ensure(context.Background()) })
+		synctest.Wait()
+		if n := env.launches.Load(); n != 1 {
+			t.Fatalf("launches while OnExit runs = %d, want 1", n)
+		}
+		close(exitGate)
+		wg.Wait()
+		if err != nil || env.launches.Load() != 2 {
+			t.Fatalf("after OnExit: err %v, launches %d; want nil, 2", err, env.launches.Load())
+		}
+	})
+}

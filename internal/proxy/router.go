@@ -117,6 +117,7 @@ func newServerRoute(p *Proxy, srv *config.Server) *serverRoute {
 		OnStart:   rt.backendStarted,
 		OnExit:    rt.backendExited,
 		StopWait:  p.timing.StopWait,
+		Resident:  srv.Resident(),
 
 		BackoffBase: p.timing.BackoffBase,
 		BackoffMax:  p.timing.BackoffMax,

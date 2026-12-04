@@ -38,6 +38,7 @@ type fakeSpec struct {
 	Idle         string
 	CacheMaxAge  string
 	Env          map[string]string // extra configured env, besides the fake marker
+	Resident     bool              // `lazy: false`
 }
 
 // harness is an in-process proxy behind httptest, with the fakes it launches.
@@ -87,6 +88,9 @@ func startProxyIn(t *testing.T, dir string, specs map[string]fakeSpec, mutate ..
 		}
 		if spec.Idle != "" {
 			opts["idle"] = spec.Idle
+		}
+		if spec.Resident {
+			opts["lazy"] = false
 		}
 		if spec.CacheMaxAge != "" {
 			opts["cacheMaxAge"] = spec.CacheMaxAge

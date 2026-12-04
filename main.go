@@ -92,6 +92,14 @@ func run(ctx context.Context, args []string, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	// Every return path below stops the Backends proxy.New started; the shutdown
+	// path closes inside its window instead.
+	closed := false
+	defer func() {
+		if !closed {
+			p.Close()
+		}
+	}()
 
 	ln, err := net.Listen("tcp", net.JoinHostPort(*host, strconv.Itoa(*port)))
 	if err != nil {
@@ -120,6 +128,7 @@ func run(ctx context.Context, args []string, stderr io.Writer) error {
 			_ = srv.Close() // also unblocks a Session write stuck on a stalled client
 		}
 	}()
+	closed = true
 	p.Close()
 	<-httpDone
 	return nil

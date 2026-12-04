@@ -260,9 +260,21 @@ func TestLogLevelIsCaseInsensitiveAndDefaultsToInfo(t *testing.T) {
 		t.Errorf("default level should be info:\n%s", log)
 	}
 
-	for _, level := range []string{"DEBUG", "Info", "WARN", "error"} {
-		r := start(t, level, cfg)
+	// Each spelling maps to the right effective level: the start-up INFO record
+	// is shown at debug and info, the DEBUG Server record only at debug.
+	for _, tc := range []struct {
+		level       string
+		debug, info bool
+	}{{"DEBUG", true, true}, {"Info", false, true}, {"WARN", false, false}, {"error", false, false}} {
+		r := start(t, tc.level, cfg)
 		r.stop(t)
+		log := r.stderr.String()
+		if got := strings.Contains(log, "level=DEBUG"); got != tc.debug {
+			t.Errorf("--log-level %s: DEBUG records present = %v, want %v:\n%s", tc.level, got, tc.debug, log)
+		}
+		if got := strings.Contains(log, "level=INFO"); got != tc.info {
+			t.Errorf("--log-level %s: INFO records present = %v, want %v:\n%s", tc.level, got, tc.info, log)
+		}
 	}
 
 	r = start(t, "ERROR", cfg)

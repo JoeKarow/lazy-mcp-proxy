@@ -234,7 +234,7 @@ func TestCrashGoesToStoppedAndDoesNotRestartWhileIdle(t *testing.T) {
 	})
 }
 
-// Stop during a Start waits for it and leaves nothing running.
+// Stop during a Start leaves nothing running.
 func TestStopDuringStartLeavesNothingRunning(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
@@ -246,6 +246,8 @@ func TestStopDuringStartLeavesNothingRunning(t *testing.T) {
 		synctest.Wait()
 		b.Stop()
 		wg.Wait()
+		time.Sleep(2 * time.Second) // the launch Stop did not wait for ends, and is killed
+		synctest.Wait()
 		if err == nil || env.live.Load() != 0 {
 			t.Fatalf("ensure = %v, live %d; want an error and no live process", err, env.live.Load())
 		}
@@ -416,6 +418,28 @@ func TestOnStartRunsUnderTheStartTimeout(t *testing.T) {
 		}
 		if err := startErr(t, b.ensure(context.Background())); err.Code != CodeStartFailed || env.launches.Load() != 1 {
 			t.Errorf("inside the gate: %v with %d launches, want -32010 and 1", err, env.launches.Load())
+		}
+	})
+}
+
+// A launch that stalls is part of the Start: it hits the start timeout, and a
+// process that arrives after that is killed.
+func TestStalledLaunchHitsTheStartTimeout(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		env := &fakeEnv{launchDelay: time.Hour}
+		b := newTestBackend(t, env)
+		began := time.Now()
+		if got := startErr(t, b.ensure(context.Background())).Code; got != CodeStartTimeout {
+			t.Fatalf("code %d, want -32011", got)
+		}
+		if took := time.Since(began); took != 30*time.Second {
+			t.Fatalf("the Start took %v, want the 30s timeout", took)
+		}
+		time.Sleep(time.Hour)
+		synctest.Wait()
+		if env.live.Load() != 0 {
+			t.Fatalf("%d processes alive after the late launch, want 0", env.live.Load())
 		}
 	})
 }

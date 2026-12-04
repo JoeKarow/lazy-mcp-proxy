@@ -19,6 +19,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -398,12 +399,16 @@ func (b *Backend) runStart(ctx context.Context, run *startRun) {
 		b.starting = nil
 		run.err = err
 		b.setStateLocked(StateStopped)
+		var warn func()
 		var se *StartError
 		if errors.As(err, &se) {
-			b.openGateLocked(se.Reason)
+			warn = b.openGateLocked(se.Reason)
 		}
 		close(run.done)
 		b.mu.Unlock()
+		if warn != nil {
+			warn()
+		}
 		return
 	}
 	b.startedAt = time.Now()
@@ -426,6 +431,7 @@ func (b *Backend) runStart(ctx context.Context, run *startRun) {
 	}
 	b.mu.Lock()
 	b.starting = nil
+	var warn func() // the failed-Start warning, logged once the lock is released
 	switch {
 	case b.run != p:
 		// The process died during OnStart. readLoop saw b.starting set, so it
@@ -454,7 +460,7 @@ func (b *Backend) runStart(ctx context.Context, run *startRun) {
 		// The gate opens in the same critical section that makes the Backend
 		// stopped: finishStop would let a caller launch in between.
 		run.err = &StartError{Code: code, Server: b.opts.Server.Name, Reason: reason}
-		b.openGateLocked(reason)
+		warn = b.openGateLocked(reason)
 		b.setStateLocked(StateStopped)
 		close(b.stopped)
 	default:
@@ -475,11 +481,16 @@ func (b *Backend) runStart(ctx context.Context, run *startRun) {
 	}
 	close(run.done)
 	b.mu.Unlock()
+	if warn != nil {
+		warn()
+	}
 }
 
 // openGateLocked records a failed Start: the next attempt waits base, 2x
-// base, 4x base ... up to max, and a success resets it.
-func (b *Backend) openGateLocked(reason string) {
+// base, 4x base ... up to max, and a success resets it. It returns the warning
+// to log, which the caller runs after releasing b.mu so a slow log sink cannot
+// block admission or reaping.
+func (b *Backend) openGateLocked(reason string) func() {
 	delay := b.opts.BackoffMax
 	if b.fails < 32 { // shifting further would overflow
 		if d := b.opts.BackoffBase << b.fails; d > 0 && d < delay {
@@ -490,7 +501,7 @@ func (b *Backend) openGateLocked(reason string) {
 	b.lastReason = reason
 	b.lastErr.Store(&reason)
 	b.retryAt.Store(time.Now().Add(delay).UnixNano())
-	b.log.Warn("backend start failed", "reason", reason, "retry_in", delay)
+	return func() { b.log.Warn("backend start failed", "reason", reason, "retry_in", delay) }
 }
 
 // armLocked starts the idle timer; disarmLocked cancels it. A timer that has
@@ -682,7 +693,7 @@ func (b *Backend) readLoop(p process) {
 		b.opts.OnExit(err)
 	}
 	b.mu.Lock()
-	defer b.mu.Unlock()
+	var warn func()
 	if resident := b.opts.Server.Resident(); resident || duringStart {
 		// A Resident that dies waits out the gate like a failed Start, so a
 		// Server that crashes on arrival cannot restart in a tight loop. The
@@ -692,7 +703,7 @@ func (b *Backend) readLoop(p process) {
 		if resident && uptime >= b.opts.BackoffMax {
 			b.fails = 0
 		}
-		b.openGateLocked(fmt.Sprintf("backend exited: %v", err))
+		warn = b.openGateLocked(fmt.Sprintf("backend exited: %v", err))
 	}
 	b.setStateLocked(StateStopped)
 	close(b.stopped)
@@ -702,6 +713,10 @@ func (b *Backend) readLoop(p process) {
 		default:
 		}
 	}
+	b.mu.Unlock()
+	if warn != nil {
+		warn()
+	}
 }
 
 // cmdProcess is a process launched with exec over the go-sdk CommandTransport.
@@ -710,6 +725,7 @@ type cmdProcess struct {
 	cmd    *exec.Cmd
 	stderr *os.File // read end of the stderr pipe
 	once   sync.Once
+	exited chan struct{} // closed once the process is reaped; frees the launching thread
 }
 
 func (p *cmdProcess) pid() int { return p.cmd.Process.Pid }
@@ -719,6 +735,7 @@ const groupGoneWithin = 2 * time.Second
 
 func (p *cmdProcess) stop(wait time.Duration) {
 	p.once.Do(func() {
+		defer close(p.exited)
 		pgid := p.pid()
 		closed := make(chan struct{})
 		go func() {
@@ -743,6 +760,7 @@ func (p *cmdProcess) stop(wait time.Duration) {
 
 func (p *cmdProcess) kill() {
 	p.once.Do(func() {
+		defer close(p.exited)
 		pgid := p.pid()
 		_ = syscall.Kill(-pgid, syscall.SIGKILL)
 		_ = p.Connection.Close() // the leader is dead, so this only reaps it
@@ -771,9 +789,31 @@ func (b *Backend) start(ctx context.Context) (process, json.RawMessage, error) {
 		return nil, nil, &StartError{Code: code, Server: name, Reason: fmt.Sprintf(format, a...)}
 	}
 
-	p, err := b.launchFn()
-	if err != nil {
-		return fail(CodeStartFailed, "launch: %v", err)
+	// The launch is part of the Start, so it runs under the same deadline. One
+	// that finishes after it is killed.
+	type launched struct {
+		p   process
+		err error
+	}
+	launching := make(chan launched, 1)
+	go func() {
+		p, err := b.launchFn()
+		launching <- launched{p, err}
+	}()
+	var p process
+	select {
+	case l := <-launching:
+		if l.err != nil {
+			return fail(CodeStartFailed, "launch: %v", l.err)
+		}
+		p = l.p
+	case <-ctx.Done():
+		go func() {
+			if l := <-launching; l.p != nil {
+				l.p.kill()
+			}
+		}()
+		return fail(CodeStartTimeout, "no initialize response within %s", b.opts.Server.StartTimeout)
 	}
 	type outcome struct {
 		result json.RawMessage
@@ -814,14 +854,32 @@ func (b *Backend) launch() (process, error) {
 	cmd.Stderr = w
 	// The transport's own SIGTERM timer is pushed out of reach: stop() runs
 	// the ADR 0004 sequence, which signals the whole group.
-	conn, err := (&mcp.CommandTransport{Command: cmd, TerminateDuration: time.Hour}).Connect(context.Background())
+	// Pdeathsig fires when the thread that forked the child exits, so that
+	// thread is pinned until the process is reaped. A locked goroutine that
+	// returns takes its thread with it, hence the unlock first.
+	type connected struct {
+		conn mcp.Connection
+		err  error
+	}
+	exited := make(chan struct{})
+	started := make(chan connected, 1)
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		conn, err := (&mcp.CommandTransport{Command: cmd, TerminateDuration: time.Hour}).Connect(context.Background())
+		started <- connected{conn, err}
+		if err == nil {
+			<-exited
+		}
+	}()
+	c := <-started
 	_ = w.Close() // the child holds its own copy
-	if err != nil {
+	if c.err != nil {
 		_ = r.Close()
-		return nil, err
+		return nil, c.err
 	}
 	go b.logStderr(r)
-	return &cmdProcess{Connection: conn, cmd: cmd, stderr: r}, nil
+	return &cmdProcess{Connection: c.conn, cmd: cmd, stderr: r, exited: exited}, nil
 }
 
 // logStderr logs each Backend stderr line at INFO, capped at 64 KiB a line.

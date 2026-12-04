@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"sync"
 	"time"
 
@@ -41,9 +42,16 @@ type routeCache struct {
 	store *cache.Store // nil: no disk, memory only
 	key   string
 
+	// writeMu serialises whoever replaces the entry (a Refresh, or the refetch
+	// of one list after a Backend list_changed), so none loses the other's update.
+	writeMu sync.Mutex
+
 	mu       sync.Mutex
 	entry    *cache.Entry  // replaced whole, never changed in place
 	inflight chan struct{} // closed when the running Refresh ends; nil if none
+	// relisting and relistAgain coalesce Backend list_changed bursts, by list method.
+	relisting   map[string]bool
+	relistAgain map[string]bool
 }
 
 func (c *routeCache) snapshot() *cache.Entry {
@@ -64,6 +72,7 @@ func (c *routeCache) end(ch chan struct{}) {
 
 // initCache loads the Server's entry from disk, if there is one.
 func (rt *serverRoute) initCache() {
+	rt.cache.relisting, rt.cache.relistAgain = map[string]bool{}, map[string]bool{}
 	rt.cache.store = rt.p.cacheStore
 	if rt.cache.store == nil {
 		return
@@ -120,13 +129,7 @@ func (rt *serverRoute) cachedAnswer(ctx context.Context, method string) (result 
 	if method == methodInitialize {
 		return e.Initialize, nil, false
 	}
-	capability := ""
-	for _, l := range cachedLists {
-		if l.method == method {
-			capability = l.capability
-		}
-	}
-	if !advertised(e.Initialize, capability) {
+	if !advertised(e.Initialize, capabilityOf(method)) {
 		return nil, &jsonrpc.Error{Code: jsonrpc.CodeMethodNotFound, Message: "method not found: " + method}, false
 	}
 	l, ok := e.Lists[method]
@@ -206,9 +209,12 @@ func (rt *serverRoute) backendStarted(initResult json.RawMessage, release func()
 // refresh asks the running Backend for each list its capabilities advertise
 // and updates the Cache entry, in memory and on disk. A list that errors
 // keeps its last good value and timestamp; a list with a nextCursor is marked
-// uncacheable. It is the one place the entry changes after a Start: comparing
-// prev with next to tell Sessions what really changed belongs here (slice #24).
+// uncacheable. A list whose canonical JSON really changed is announced to the
+// Sessions (see commit). Resource templates and the initialize result update
+// silently.
 func (rt *serverRoute) refresh(ctx context.Context, initResult json.RawMessage) {
+	rt.cache.writeMu.Lock()
+	defer rt.cache.writeMu.Unlock()
 	now := rt.p.now()
 	prev := rt.cache.snapshot()
 	next := &cache.Entry{Initialize: initResult, InitializedAt: now, Lists: map[string]cache.List{}}
@@ -228,6 +234,13 @@ func (rt *serverRoute) refresh(ctx context.Context, initResult json.RawMessage) 
 		}
 		next.Lists[l.method] = list
 	}
+	rt.commit(prev, next)
+}
+
+// commit makes next the Server's entry, in memory and on disk, and then tells
+// every Session about each list that really changed from prev, if the
+// Server's capabilities declare listChanged for it. The caller holds writeMu.
+func (rt *serverRoute) commit(prev, next *cache.Entry) {
 	rt.cache.mu.Lock()
 	rt.cache.entry = next
 	rt.cache.mu.Unlock()
@@ -236,6 +249,135 @@ func (rt *serverRoute) refresh(ctx context.Context, initResult json.RawMessage) 
 			rt.log.Warn("cache entry not written", "err", err)
 		}
 	}
+	if prev == nil {
+		return // a cold fill: no Session has seen anything yet
+	}
+	for _, l := range cachedLists {
+		notification, ok := listChangedNotification(l.method)
+		if ok && listsDiffer(prev.Lists[l.method], next.Lists[l.method]) && listChangedDeclared(next.Initialize, l.capability) {
+			rt.broadcast(notification, nil)
+		}
+	}
+}
+
+// listChangedNotification is the notification that announces a change to the
+// list method (tools/list, prompts/list, resources/list). Resource templates
+// have none.
+func listChangedNotification(method string) (string, bool) {
+	if method == "resources/templates/list" {
+		return "", false
+	}
+	prefix, ok := strings.CutSuffix(method, "/list")
+	return "notifications/" + prefix + "/list_changed", ok
+}
+
+// listMethodOf is the inverse: the list a Backend's list_changed is about.
+func listMethodOf(notification string) (string, bool) {
+	for _, l := range cachedLists {
+		if n, ok := listChangedNotification(l.method); ok && n == notification {
+			return l.method, true
+		}
+	}
+	return "", false
+}
+
+// listsDiffer reports whether two cached lists are a real change: both hold a
+// complete first page (a paginated list is never compared) and their
+// canonical JSON differs. A list with no previous value is not a change.
+func listsDiffer(prev, next cache.List) bool {
+	if prev.Uncacheable || next.Uncacheable || prev.Result == nil || next.Result == nil {
+		return false
+	}
+	return canonicalJSON(prev.Result) != canonicalJSON(next.Result)
+}
+
+// canonicalJSON re-encodes raw with object keys sorted and no insignificant
+// whitespace, so equal documents compare equal.
+func canonicalJSON(raw json.RawMessage) string {
+	var v any
+	if json.Unmarshal(raw, &v) != nil {
+		return string(raw)
+	}
+	out, err := json.Marshal(v)
+	if err != nil {
+		return string(raw)
+	}
+	return string(out)
+}
+
+// listChangedDeclared reports whether the initialize result's capabilities
+// declare listChanged for name.
+func listChangedDeclared(initResult json.RawMessage, name string) bool {
+	var got struct {
+		Capabilities map[string]struct {
+			ListChanged bool `json:"listChanged"`
+		} `json:"capabilities"`
+	}
+	return json.Unmarshal(initResult, &got) == nil && got.Capabilities[name].ListChanged
+}
+
+// backendListChanged handles a Backend's own list_changed: the proxy refetches
+// that list itself. A burst coalesces: while one refetch runs, further
+// notifications only mark it to run once more.
+func (rt *serverRoute) backendListChanged(method string) {
+	c := &rt.cache
+	c.mu.Lock()
+	if c.relisting[method] {
+		c.relistAgain[method] = true
+		c.mu.Unlock()
+		return
+	}
+	if rt.ctx.Err() != nil {
+		c.mu.Unlock()
+		return
+	}
+	c.relisting[method] = true
+	c.mu.Unlock()
+	rt.refreshes.Add(1)
+	go func() {
+		defer rt.refreshes.Done()
+		for {
+			rt.relist(method)
+			c.mu.Lock()
+			if !c.relistAgain[method] {
+				delete(c.relisting, method)
+				c.mu.Unlock()
+				return
+			}
+			delete(c.relistAgain, method)
+			c.mu.Unlock()
+		}
+	}()
+}
+
+// relist refetches one list after the Backend said it changed.
+func (rt *serverRoute) relist(method string) {
+	c := &rt.cache
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	prev := c.snapshot()
+	if prev == nil || !advertised(prev.Initialize, capabilityOf(method)) {
+		return // nothing cached yet: the Start's Refresh fills it
+	}
+	ctx, cancel := context.WithTimeout(rt.ctx, rt.srv.StartTimeout)
+	defer cancel()
+	list, err := rt.fetchList(ctx, method, rt.p.now())
+	if err != nil {
+		rt.log.Warn("list refresh failed, keeping the last good value", "method", method, "err", err)
+		return
+	}
+	next := prev.Clone()
+	next.Lists[method] = list
+	rt.commit(prev, next)
+}
+
+func capabilityOf(method string) string {
+	for _, l := range cachedLists {
+		if l.method == method {
+			return l.capability
+		}
+	}
+	return ""
 }
 
 // fetchList requests the first page of a list from the Backend.

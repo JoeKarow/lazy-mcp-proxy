@@ -428,17 +428,27 @@ func (rt *serverRoute) backendNotification(m *jsonrpc.Request) {
 			s.notify(m.Method, m.Params)
 		}
 	case strings.HasSuffix(m.Method, "/list_changed"):
-		// list_changed fan-out is the Refresh slice's: it needs the cache diff.
+		// Never forwarded as is: the proxy refetches the list, and the Sessions
+		// hear of it only if the cache really changed (cache.go).
+		if method, ok := listMethodOf(m.Method); ok {
+			rt.backendListChanged(method)
+		}
 	default: // logging/message and anything unknown
-		rt.mu.Lock()
-		all := make([]*session, 0, len(rt.sessions))
-		for _, s := range rt.sessions {
-			all = append(all, s)
-		}
-		rt.mu.Unlock()
-		for _, s := range all {
-			s.notify(m.Method, m.Params)
-		}
+		rt.broadcast(m.Method, m.Params)
+	}
+}
+
+// broadcast sends a notification to every Session's GET stream; one without a
+// stream misses it.
+func (rt *serverRoute) broadcast(method string, params json.RawMessage) {
+	rt.mu.Lock()
+	all := make([]*session, 0, len(rt.sessions))
+	for _, s := range rt.sessions {
+		all = append(all, s)
+	}
+	rt.mu.Unlock()
+	for _, s := range all {
+		s.notify(method, params)
 	}
 }
 

@@ -113,6 +113,7 @@ func run(ctx context.Context, args []string, stderr io.Writer) error {
 	if err := srv.Shutdown(shutCtx); err != nil {
 		_ = srv.Close()
 	}
+	p.Close()
 	return nil
 }
 

@@ -1,7 +1,7 @@
 // Package proxy is the HTTP surface of lazy-mcp-proxy: routes, the Host and
-// Origin checks, healthz and /status. Sessions, the router and the Backend
-// hookup arrive in later slices; until then a configured Server's MCP endpoint
-// answers 501.
+// Origin checks, healthz and /status, plus the Sessions and the router that
+// carry a client request to a Server's Backend and the answer back (ADR 0001,
+// ADR 0002, ADR 0006).
 package proxy
 
 import (
@@ -57,6 +57,8 @@ type Proxy struct {
 	timing  Timing
 	now     func() time.Time
 
+	routes map[string]*serverRoute // by Server name, enabled Servers only
+
 	mu           sync.Mutex
 	lastActivity time.Time
 	activeSSE    atomic.Int64 // open GET streams; maintained once streams exist
@@ -86,10 +88,25 @@ func New(opts Options) (*Proxy, error) {
 		p.now = time.Now
 	}
 	p.lastActivity = p.now()
+	p.routes = map[string]*serverRoute{}
 	for _, s := range p.cfg.Enabled() {
 		p.log.Info("server configured", "server", s)
+		p.routes[s.Name] = newServerRoute(p, s)
 	}
 	return p, nil
+}
+
+// Close ends every Session and stops every Backend, in parallel.
+func (p *Proxy) Close() {
+	var wg sync.WaitGroup
+	for _, rt := range p.routes {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rt.close()
+		}()
+	}
+	wg.Wait()
 }
 
 func orDefault(d, def time.Duration) time.Duration {
@@ -133,7 +150,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if _, ok := p.cfg.Lookup(name); !ok {
+	rt, ok := p.routes[name]
+	if !ok {
 		http.NotFound(w, r)
 		return
 	}
@@ -145,7 +163,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	case "mcp", "mcp/":
 		p.touch()
-		http.Error(w, "not implemented", http.StatusNotImplemented)
+		rt.serveMCP(w, r)
 		return
 	}
 	http.NotFound(w, r)

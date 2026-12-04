@@ -113,19 +113,6 @@ func TestUnknownAndDisabledAreAPlain404(t *testing.T) {
 	}
 }
 
-// Until the tracer bullet, a configured Server's MCP endpoint is a plain 501
-// at both spellings, with no redirect.
-func TestMCPEndpointIsNotImplementedYet(t *testing.T) {
-	p := newProxy(t, proxy.Options{})
-	for _, target := range []string{"/servers/alpha/mcp", "/servers/alpha/mcp/"} {
-		for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodDelete} {
-			if rec := do(p, method, target, nil); rec.Code != http.StatusNotImplemented {
-				t.Errorf("%s %s = %d, want 501", method, target, rec.Code)
-			}
-		}
-	}
-}
-
 func TestHostCheck(t *testing.T) {
 	p := newProxy(t, proxy.Options{})
 	for _, host := range []string{"evil.example.com", "evil.example.com:8080", "localhost.evil.com", "10.0.0.1:80", "0.0.0.0"} {

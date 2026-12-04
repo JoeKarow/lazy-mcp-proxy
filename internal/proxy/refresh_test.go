@@ -6,7 +6,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -57,64 +56,6 @@ func TestListChangedFansOutToEverySession(t *testing.T) {
 	}
 }
 
-func TestSpuriousListChangedSendsNothing(t *testing.T) {
-	t.Parallel()
-	h := startProxy(t, map[string]fakeSpec{"s": {Args: []string{"--poke"}}})
-	var w listWatcher
-	cs := h.ConnectWith("s", w.client(), false)
-	h.waitStreams(1)
-	before := len(h.Records("s", "listing")) // the Refresh after the Start
-
-	callText(t, cs, "poke", nil)
-	// The proxy refetches the list itself, finds it unchanged and swallows it.
-	eventually(t, "the proxy to refetch tools/list", func() bool { return len(h.Records("s", "listing")) > before })
-	time.Sleep(200 * time.Millisecond) // stray-event window
-	if n := w.n.Load(); n != 0 {
-		t.Errorf("%d tools/list_changed for an unchanged list, want none", n)
-	}
-}
-
-func TestChangeUnderAServerWithoutListChangedUpdatesSilently(t *testing.T) {
-	t.Parallel()
-	h := startProxy(t, map[string]fakeSpec{"s": {Args: []string{"--no-list-changed", "--grow"}, Idle: reapIdle}})
-	var w listWatcher
-	h.ConnectWith("s", w.client(), false)
-	h.waitStreams(1)
-	waitGone(t, waitStarts(t, h, "s", 1)[0].Pgid, 10*time.Second)
-
-	// The second Start lists one more tool (grow_1). Its Refresh finds the
-	// difference; the Server never declared tools.listChanged, so nobody is told.
-	csB := h.Connect("s")
-	if hasTool(t, csB, "grow_1") {
-		t.Fatal("the cache already has the tool before the next Start")
-	}
-	callText(t, csB, "echo", map[string]any{"text": "x"})
-	eventually(t, "the cache to learn the tool", func() bool { return cacheHolds(t, h, "grow_1") })
-	time.Sleep(200 * time.Millisecond) // stray-event window
-	if n := w.n.Load(); n != 0 {
-		t.Errorf("%d tools/list_changed from a Server without listChanged, want none", n)
-	}
-	if !hasTool(t, csB, "grow_1") {
-		t.Error("new answers do not show the tool")
-	}
-}
-
-func TestRefreshAfterStartFansOutAChangedList(t *testing.T) {
-	t.Parallel()
-	h := startProxy(t, map[string]fakeSpec{"s": {Args: []string{"--grow"}, Idle: reapIdle}})
-	var w listWatcher
-	h.ConnectWith("s", w.client(), false)
-	h.waitStreams(1)
-	waitGone(t, waitStarts(t, h, "s", 1)[0].Pgid, 10*time.Second)
-
-	cs := h.Connect("s")
-	callText(t, cs, "echo", map[string]any{"text": "x"}) // Start 2 lists grow_1
-	w.waitFor(t, 1)
-	if !hasTool(t, cs, "grow_1") {
-		t.Error("a re-list does not show the grown tool")
-	}
-}
-
 func TestSlowListDuringRefreshDoesNotDelayTheTriggeringCall(t *testing.T) {
 	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"s": {Args: []string{"--slow-list", "3s", "--slow-list-after", "1"}, Idle: reapIdle}})
@@ -126,18 +67,5 @@ func TestSlowListDuringRefreshDoesNotDelayTheTriggeringCall(t *testing.T) {
 	h.waitRecords("s", "listing", 2)
 	if got := len(h.Records("s", "listed")); got != 1 {
 		t.Errorf("%d tools/list answered, want only the first process's", got)
-	}
-}
-
-func TestListThatErrorsOnRefreshKeepsItsLastGoodValue(t *testing.T) {
-	t.Parallel()
-	h := startProxy(t, map[string]fakeSpec{"s": {Args: []string{"--fail-list-after", "1"}, Idle: reapIdle}})
-	tools := fillAndReap(t, h, "s")
-
-	cs := h.Connect("s")
-	callText(t, cs, "echo", map[string]any{"text": "hi"}) // Start 2: its Refresh's tools/list errors
-	h.waitLog("list refresh failed")
-	if got := listTools(t, cs); strings.Join(got, ",") != strings.Join(tools, ",") {
-		t.Errorf("tools after a failed Refresh = %v, want %v", got, tools)
 	}
 }

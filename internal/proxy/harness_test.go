@@ -211,10 +211,6 @@ func (h *harness) failedStarts() int {
 
 // Options mutators for startProxy.
 
-func withClock(c *clock) func(*proxy.Options) {
-	return func(o *proxy.Options) { o.Now = c.Now }
-}
-
 func withStopWait(d time.Duration) func(*proxy.Options) {
 	return func(o *proxy.Options) { o.StopWait = d }
 }

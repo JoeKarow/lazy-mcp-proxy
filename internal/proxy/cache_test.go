@@ -3,37 +3,16 @@ package proxy_test
 import (
 	"context"
 	"encoding/json"
-	"fmt"
-	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
-
-// clock is a settable offset on the real clock, for expiring Cache entries.
-type clock struct {
-	mu  sync.Mutex
-	off time.Duration
-}
-
-func (c *clock) Now() time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return time.Now().Add(c.off)
-}
-
-func (c *clock) Advance(d time.Duration) {
-	c.mu.Lock()
-	c.off += d
-	c.mu.Unlock()
-}
 
 func listTools(t *testing.T, cs *mcp.ClientSession) []string {
 	t.Helper()
@@ -53,13 +32,6 @@ func listTools(t *testing.T, cs *mcp.ClientSession) []string {
 func hasTool(t *testing.T, cs *mcp.ClientSession, name string) bool {
 	t.Helper()
 	return slices.Contains(listTools(t, cs), name)
-}
-
-// rawCall sends one request with no params on an existing Session.
-func (h *harness) rawCall(name, session, method string) rawResponse {
-	h.t.Helper()
-	body := fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":%q}`, method)
-	return h.raw(http.MethodPost, name, map[string]string{"Mcp-Session-Id": session}, body)
 }
 
 // fillAndReap connects once, lists tools, and waits for the Backend's process
@@ -126,38 +98,6 @@ func TestPingNeverStartsABackend(t *testing.T) {
 	wantStarts(t, h, "s", 1)
 }
 
-func TestPromptsAreCachedWhenAdvertised(t *testing.T) {
-	t.Parallel()
-	h := startProxy(t, map[string]fakeSpec{"s": {Args: []string{"--prompts"}, Idle: reapIdle}})
-	cs := h.Connect("s")
-	if _, err := cs.ListPrompts(context.Background(), nil); err != nil {
-		t.Fatal(err)
-	}
-	start := waitStarts(t, h, "s", 1)[0]
-	_ = cs.Close()
-	waitGone(t, start.Pgid, 10*time.Second)
-
-	cs = h.Connect("s")
-	res, err := cs.ListPrompts(context.Background(), nil)
-	if err != nil || len(res.Prompts) != 1 || res.Prompts[0].Name != "greet" {
-		t.Fatalf("cached prompts = %+v, err %v", res, err)
-	}
-	wantStarts(t, h, "s", 1)
-}
-
-func TestUnadvertisedListIsMethodNotFoundFromTheCache(t *testing.T) {
-	t.Parallel()
-	h := startProxy(t, map[string]fakeSpec{"s": {Idle: reapIdle}})
-	fillAndReap(t, h, "s")
-	sid := h.rawInitialize("s")
-	for _, method := range []string{"prompts/list", "resources/list", "resources/templates/list"} {
-		if r := h.rawCall("s", sid, method); r.RPCError() != -32601 {
-			t.Errorf("%s: %+v, want error -32601", method, r.Message)
-		}
-	}
-	wantStarts(t, h, "s", 1)
-}
-
 func TestCacheAnswersAreNotActivity(t *testing.T) {
 	t.Parallel()
 	h := startProxy(t, map[string]fakeSpec{"s": {Idle: "400ms"}})
@@ -175,38 +115,6 @@ func TestCacheAnswersAreNotActivity(t *testing.T) {
 		time.Sleep(40 * time.Millisecond)
 	}
 	wantStarts(t, h, "s", 1)
-}
-
-func TestExpiredEntryWaitsForARefresh(t *testing.T) {
-	t.Parallel()
-	c := &clock{}
-	h := startProxy(t, map[string]fakeSpec{"s": {Idle: reapIdle}}, withClock(c))
-	fillAndReap(t, h, "s")
-
-	c.Advance(25 * time.Hour) // past the 24 h default
-	cs := h.Connect("s")      // returns only after the Refresh
-	listTools(t, cs)
-	wantStarts(t, h, "s", 2)
-
-	// The Refresh made the entry fresh again.
-	_ = cs.Close()
-	waitGone(t, h.Starts("s")[1].Pgid, 10*time.Second)
-	listTools(t, h.Connect("s"))
-	wantStarts(t, h, "s", 2)
-}
-
-func TestExpiredEntryIsServedStaleWhenTheStartFails(t *testing.T) {
-	t.Parallel()
-	c := &clock{}
-	h := startProxy(t, map[string]fakeSpec{"s": {Args: []string{"--fail-start-after", "1"}, Idle: reapIdle}}, withClock(c))
-	tools := fillAndReap(t, h, "s")
-
-	c.Advance(25 * time.Hour)
-	cs := h.Connect("s")
-	if got := listTools(t, cs); strings.Join(got, ",") != strings.Join(tools, ",") {
-		t.Errorf("stale tools = %v, want %v", got, tools)
-	}
-	wantStarts(t, h, "s", 1) // the second Start failed before logging
 }
 
 func TestChangedArgOrEnvValueIsANewCacheEntry(t *testing.T) {

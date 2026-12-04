@@ -3,6 +3,7 @@ package proxy_test
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strings"
 	"testing"
@@ -189,11 +190,77 @@ func TestFailStartReturns32010(t *testing.T) {
 	if r.Header.Get("Mcp-Session-Id") != "" {
 		t.Error("a failed Start must not mint a Session")
 	}
+	// Issue #5: POST responses are always SSE, an error answer included.
+	if ct := r.Header.Get("Content-Type"); r.Status != http.StatusOK || !strings.HasPrefix(ct, "text/event-stream") {
+		t.Errorf("failed cold initialize: status %d, Content-Type %q; want 200 text/event-stream", r.Status, ct)
+	}
 	// The go-sdk client sees the same code.
 	_, err := h.TryConnect("bad")
 	var je *jsonrpc.Error
 	if !errors.As(err, &je) || je.Code != backend.CodeStartFailed {
 		t.Errorf("client error = %v, want JSON-RPC -32010", err)
+	}
+}
+
+// Issue #6/#23: every error message the proxy makes names the Server.
+func TestEveryProxyErrorNamesTheServer(t *testing.T) {
+	t.Parallel()
+	h := startProxy(t, map[string]fakeSpec{"named": {}, "broken": {Args: []string{"--fail-start"}}})
+	id := h.rawInitialize("named")
+	crash := `{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"crash","arguments":{}}}`
+	for name, r := range map[string]rawResponse{
+		"parse error":        h.raw(http.MethodPost, "named", nil, `{`),
+		"no initialize":      h.raw(http.MethodPost, "named", nil, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`),
+		"unknown session":    h.raw(http.MethodPost, "named", sid("nope"), callCountBody),
+		"method not found":   h.raw(http.MethodPost, "named", sid(id), `{"jsonrpc":"2.0","id":2,"method":"prompts/list"}`),
+		"backend exited":     h.raw(http.MethodPost, "named", sid(id), crash),
+		"failed cold start":  h.raw(http.MethodPost, "broken", nil, initializeBody),
+		"gate open (second)": h.raw(http.MethodPost, "broken", nil, initializeBody),
+	} {
+		e, _ := r.Message["error"].(map[string]any)
+		msg, _ := e["message"].(string)
+		want := `server "named"`
+		if strings.HasPrefix(name, "failed") || strings.HasPrefix(name, "gate") {
+			want = `server "broken"`
+		}
+		if !strings.Contains(msg, want) {
+			t.Errorf("%s: error message %q does not name the server (%s)", name, msg, want)
+		}
+	}
+}
+
+// Issue #10: at DEBUG the full JSON-RPC bodies are logged in all four
+// directions with the Server and the Session; at INFO none of it is.
+func TestDebugLogsJSONRPCBodiesInBothDirections(t *testing.T) {
+	t.Parallel()
+	run := func(level slog.Level) []string {
+		logs := &syncBuffer{}
+		h := startProxy(t, map[string]fakeSpec{"echo": {}}, func(o *proxy.Options) {
+			o.Logger = slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: level}))
+		})
+		callText(t, h.Connect("echo"), "echo", map[string]any{"text": "needle-xyz"})
+		h.Proxy.Close()
+		return strings.Split(logs.String(), "\n")
+	}
+	debug := run(slog.LevelDebug)
+	for _, dir := range []string{"client->proxy", "proxy->backend", "backend->proxy", "proxy->client"} {
+		found := false
+		for _, line := range debug {
+			if strings.Contains(line, "dir="+dir) && strings.Contains(line, "needle-xyz") {
+				found = true
+				if !strings.Contains(line, "server=echo") || (dir != "proxy->backend" && dir != "backend->proxy" && !strings.Contains(line, "session=")) {
+					t.Errorf("%s line lacks the server or Session: %s", dir, line)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("no DEBUG line with dir=%s carrying the tools/call body", dir)
+		}
+	}
+	for _, line := range run(slog.LevelInfo) {
+		if strings.Contains(line, "needle-xyz") || strings.Contains(line, "tools/call") {
+			t.Errorf("INFO logged a body: %s", line)
+		}
 	}
 }
 

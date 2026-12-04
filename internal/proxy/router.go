@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
 	"sync"
 	"sync/atomic"
@@ -172,17 +171,44 @@ func (rt *serverRoute) forward(s *session, req *jsonrpc.Request) {
 		}
 		return
 	case err != nil:
-		s.reply(&jsonrpc.Response{ID: req.ID, Error: rpcError(err)})
+		s.reply(&jsonrpc.Response{ID: req.ID, Error: rt.rpcError(err)})
 		return
 	}
 
-	err = rt.backend.Send(s.ctx, &jsonrpc.Request{ID: id, Method: req.Method, Params: params})
+	err = rt.sendBackend(s.ctx, s.id, &jsonrpc.Request{ID: id, Method: req.Method, Params: params})
 	if err != nil {
 		if rt.take(call.key) != nil {
 			release()
-			s.reply(&jsonrpc.Response{ID: req.ID, Error: rpcError(err)})
+			s.reply(&jsonrpc.Response{ID: req.ID, Error: rt.rpcError(err)})
 		}
 	}
+}
+
+// logWire logs one JSON-RPC message in full at DEBUG (issue #10): dir is
+// client->proxy, proxy->client, proxy->backend or backend->proxy, and sid is
+// the Session it belongs to, empty when it belongs to none. Protocol traffic
+// only: config args and env never pass through here. Nothing is encoded
+// unless DEBUG is on.
+func (rt *serverRoute) logWire(dir, sid string, msg jsonrpc.Message) {
+	if !rt.log.Enabled(context.Background(), slog.LevelDebug) {
+		return
+	}
+	body, err := jsonrpc.EncodeMessage(msg)
+	if err != nil {
+		return
+	}
+	attrs := []any{"dir", dir, "body", string(body)}
+	if sid != "" {
+		attrs = append(attrs, "session", sid)
+	}
+	rt.log.Debug("jsonrpc", attrs...)
+}
+
+// sendBackend writes a message to the Backend, logging it first. Every write
+// to the Backend after its Start goes through here.
+func (rt *serverRoute) sendBackend(ctx context.Context, sid string, msg jsonrpc.Message) error {
+	rt.logWire("proxy->backend", sid, msg)
+	return rt.backend.Send(ctx, msg)
 }
 
 // take removes a pending call from the table (and its progress token), or
@@ -211,9 +237,15 @@ func (rt *serverRoute) fromBackend(msg jsonrpc.Message) {
 	case *jsonrpc.Response:
 		key, ok := m.ID.Raw().(int64)
 		if !ok {
+			rt.logWire("backend->proxy", "", m)
 			return
 		}
 		call := rt.take(key)
+		sid := ""
+		if call != nil && call.sess != nil {
+			sid = call.sess.id
+		}
+		rt.logWire("backend->proxy", sid, m)
 		if call == nil {
 			rt.log.Debug("response for an unknown request id", "id", key) // a dropped late reply, usually
 			return
@@ -223,6 +255,7 @@ func (rt *serverRoute) fromBackend(msg jsonrpc.Message) {
 			rt.settle(call.sess)
 		}
 	case *jsonrpc.Request:
+		rt.logWire("backend->proxy", "", m)
 		if m.IsCall() {
 			go rt.serverRequest(m) // it writes to a Session: not on the read loop
 			return
@@ -242,7 +275,7 @@ func (rt *serverRoute) backendExited(error) {
 	rt.mu.Unlock()
 	for _, call := range calls {
 		call.answer(&jsonrpc.Response{
-			Error: &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: fmt.Sprintf("server %q: backend exited", rt.srv.Name)},
+			Error: rt.rpcErr(jsonrpc.CodeInternalError, "backend exited"),
 		})
 	}
 	for _, c := range srvCalls {
@@ -250,13 +283,14 @@ func (rt *serverRoute) backendExited(error) {
 	}
 }
 
-// rpcError maps an error from the Backend layer to a JSON-RPC error.
-func rpcError(err error) *jsonrpc.Error {
+// rpcError maps an error from the Backend layer to a JSON-RPC error that
+// names the Server (a StartError already does).
+func (rt *serverRoute) rpcError(err error) *jsonrpc.Error {
 	var se *backend.StartError
 	if errors.As(err, &se) {
 		return &jsonrpc.Error{Code: int64(se.Code), Message: se.Error()}
 	}
-	return &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: err.Error()}
+	return rt.rpcErr(jsonrpc.CodeInternalError, err.Error())
 }
 
 func (rt *serverRoute) session(id string) *session {

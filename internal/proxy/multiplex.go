@@ -75,7 +75,7 @@ func (rt *serverRoute) serverRequest(m *jsonrpc.Request) {
 	rt.srvByID[call.backendID] = call
 	call.timer = time.AfterFunc(rt.p.timing.ServerRequestTimeout, func() { rt.serverCallTimedOut(call) })
 	rt.mu.Unlock()
-	if err := s.conn.Write(s.ctx, &jsonrpc.Request{ID: call.clientID, Method: m.Method, Params: m.Params}); err != nil {
+	if err := s.write(&jsonrpc.Request{ID: call.clientID, Method: m.Method, Params: m.Params}); err != nil {
 		// No GET stream (or the Session just ended): fail fast, and there is
 		// nothing to cancel at the client.
 		rt.log.Debug("backend request not delivered", "session", s.id, "method", m.Method, "err", err)
@@ -113,7 +113,7 @@ func (rt *serverRoute) rpcErr(code int64, msg string) *jsonrpc.Error {
 
 // answerBackend answers a request the Backend made, if it still runs.
 func (rt *serverRoute) answerBackend(id jsonrpc.ID, result json.RawMessage, rerr error) {
-	err := rt.backend.Send(context.Background(), &jsonrpc.Response{ID: id, Result: result, Error: rerr})
+	err := rt.sendBackend(context.Background(), "", &jsonrpc.Response{ID: id, Result: result, Error: rerr})
 	if err != nil {
 		rt.log.Debug("answering a backend request failed", "err", err)
 	}
@@ -287,7 +287,7 @@ func (rt *serverRoute) graceEnded(c *pendingCall) {
 // sendCancel tells the Backend to cancel a call, under the Backend's id.
 func (rt *serverRoute) sendCancel(c *pendingCall, reason string) {
 	params := cancelParams(c.key, reason)
-	if err := rt.backend.Send(context.Background(), &jsonrpc.Request{Method: methodCancelled, Params: params}); err != nil {
+	if err := rt.sendBackend(context.Background(), c.sess.id, &jsonrpc.Request{Method: methodCancelled, Params: params}); err != nil {
 		rt.log.Debug("cancel not sent to the backend", "err", err)
 	}
 }
@@ -464,7 +464,7 @@ func (rt *serverRoute) clientNotification(s *session, m *jsonrpc.Request) {
 		if rt.target("roots") != s { // only a Session a roots/list could go to
 			return
 		}
-		if err := rt.backend.Send(context.Background(), &jsonrpc.Request{Method: m.Method, Params: m.Params}); err != nil {
+		if err := rt.sendBackend(context.Background(), s.id, &jsonrpc.Request{Method: m.Method, Params: m.Params}); err != nil {
 			rt.log.Debug("notification dropped, no backend running", "method", m.Method)
 		}
 	}

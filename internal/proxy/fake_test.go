@@ -230,6 +230,9 @@ func runFake(args []string) {
 					}
 				}
 			}
+			if method == "tools/call" {
+				record("toolcall")
+			}
 			if p, ok := req.GetParams().(*mcp.SetLoggingLevelParams); ok && method == "logging/setLevel" {
 				record("setlevel", p.Level)
 			}

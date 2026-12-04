@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -94,7 +95,7 @@ func (rt *serverRoute) servePOST(w http.ResponseWriter, r *http.Request) {
 func (rt *serverRoute) postWithoutSession(w http.ResponseWriter, r *http.Request, body []byte) {
 	msg, err := jsonrpc.DecodeMessage(body)
 	if err != nil {
-		writeRPCError(w, http.StatusBadRequest, nil, jsonrpc.CodeParseError, "parse error")
+		rt.writeRPCError(w, http.StatusBadRequest, nil, jsonrpc.CodeParseError, "parse error")
 		return
 	}
 	req, ok := msg.(*jsonrpc.Request)
@@ -103,7 +104,7 @@ func (rt *serverRoute) postWithoutSession(w http.ResponseWriter, r *http.Request
 		if ok && req.IsCall() {
 			id = req.ID.Raw()
 		}
-		writeRPCError(w, http.StatusBadRequest, id, jsonrpc.CodeInvalidRequest,
+		rt.writeRPCError(w, http.StatusBadRequest, id, jsonrpc.CodeInvalidRequest,
 			"a Session must start with initialize; this server speaks the legacy protocol only")
 		return
 	}
@@ -111,12 +112,12 @@ func (rt *serverRoute) postWithoutSession(w http.ResponseWriter, r *http.Request
 	// starts a Backend, and a failed cold Start is the client's initialize error.
 	result, rerr, _ := rt.cachedAnswer(r.Context(), methodInitialize)
 	if rerr != nil {
-		writeRPCErrorFor(w, http.StatusOK, req.ID.Raw(), rerr)
+		writeSSEError(w, req.ID.Raw(), rerr)
 		return
 	}
 	s, err := rt.newSession(result)
 	if err != nil {
-		writeRPCError(w, http.StatusInternalServerError, req.ID.Raw(), jsonrpc.CodeInternalError, err.Error())
+		rt.writeRPCError(w, http.StatusInternalServerError, req.ID.Raw(), jsonrpc.CodeInternalError, err.Error())
 		return
 	}
 	s.serve(w, r, body)
@@ -159,7 +160,7 @@ func (rt *serverRoute) serveDELETE(w http.ResponseWriter, r *http.Request) {
 func (rt *serverRoute) lookup(w http.ResponseWriter, r *http.Request) *session {
 	s := rt.session(r.Header.Get(sessionHeader))
 	if s == nil {
-		writeRPCError(w, http.StatusNotFound, nil, codeUnknownSession, "session not found")
+		rt.writeRPCError(w, http.StatusNotFound, nil, codeUnknownSession, "session not found")
 		return nil
 	}
 	if v := r.Header.Get(protocolVersionHeader); v != "" && v != s.version {
@@ -211,7 +212,7 @@ func (s *session) serve(w http.ResponseWriter, r *http.Request, body []byte) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		writeRPCError(w, http.StatusNotFound, nil, codeUnknownSession, "session not found")
+		s.route.writeRPCError(w, http.StatusNotFound, nil, codeUnknownSession, "session not found")
 		return
 	}
 	s.active++
@@ -287,7 +288,7 @@ func (s *session) can(capability string) bool {
 // notify sends a notification to the client over its GET stream. A Session
 // without one (or already ended) misses it.
 func (s *session) notify(method string, params json.RawMessage) {
-	if err := s.conn.Write(s.ctx, &jsonrpc.Request{Method: method, Params: params}); err != nil {
+	if err := s.write(&jsonrpc.Request{Method: method, Params: params}); err != nil {
 		s.route.log.Debug("notification not delivered", "session", s.id, "method", method, "err", err)
 	}
 }
@@ -314,6 +315,7 @@ func (s *session) readLoop() {
 		if err != nil {
 			return
 		}
+		s.route.logWire("client->proxy", s.id, msg)
 		if resp, ok := msg.(*jsonrpc.Response); ok { // an answer to a Backend request
 			s.route.clientResponse(s, resp)
 			continue
@@ -370,21 +372,35 @@ func (rt *serverRoute) answerList(s *session, req *jsonrpc.Request) {
 // reply writes a response to the client. A closed Session or stream just
 // drops it.
 func (s *session) reply(resp *jsonrpc.Response) {
-	if err := s.conn.Write(s.ctx, resp); err != nil {
+	if err := s.write(resp); err != nil {
 		s.route.log.Debug("response not delivered", "session", s.id, "err", err)
 	}
 }
 
-// writeRPCError writes a plain JSON-RPC error body (id null when unknown).
-func writeRPCError(w http.ResponseWriter, status int, id any, code int64, message string) {
-	writeRPCErrorFor(w, status, id, &jsonrpc.Error{Code: code, Message: message})
+// write sends a message to the client, logging it first (issue #10).
+func (s *session) write(msg jsonrpc.Message) error {
+	s.route.logWire("proxy->client", s.id, msg)
+	return s.conn.Write(s.ctx, msg)
 }
 
-func writeRPCErrorFor(w http.ResponseWriter, status int, id any, e *jsonrpc.Error) {
-	body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "error": e})
+// writeRPCError writes a plain JSON-RPC error body naming the Server (id null
+// when unknown).
+func (rt *serverRoute) writeRPCError(w http.ResponseWriter, status int, id any, code int64, message string) {
+	body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "error": rt.rpcErr(code, message)})
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_, _ = w.Write(body)
+}
+
+// writeSSEError answers a POST that has a Session-less JSON-RPC error to give
+// (a failed cold initialize) the way every POST response goes: HTTP 200 and
+// one SSE message (issue #5).
+func writeSSEError(w http.ResponseWriter, id any, e *jsonrpc.Error) {
+	body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "error": e})
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache, no-transform")
+	w.WriteHeader(http.StatusOK)
+	_, _ = fmt.Fprintf(w, "event: message\ndata: %s\n\n", body)
 }
 
 // mediaType returns the lower-cased media type of a Content-Type value.

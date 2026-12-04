@@ -123,14 +123,14 @@ func (rt *serverRoute) cachedAnswer(ctx context.Context, method string) (result 
 	if rt.initializeStale(e) {
 		startErr = rt.refreshWait(ctx, rt.initializeStale)
 		if e = rt.cache.snapshot(); e == nil {
-			return nil, rpcError(startErr), false // cold fill failed: nothing to serve
+			return nil, rt.rpcError(startErr), false // cold fill failed: nothing to serve
 		}
 	}
 	if method == methodInitialize {
 		return e.Initialize, nil, false
 	}
 	if !advertised(e.Initialize, capabilityOf(method)) {
-		return nil, &jsonrpc.Error{Code: jsonrpc.CodeMethodNotFound, Message: "method not found: " + method}, false
+		return nil, rt.rpcErr(jsonrpc.CodeMethodNotFound, "method not found: "+method), false
 	}
 	l, ok := e.Lists[method]
 	if l.Uncacheable {
@@ -145,7 +145,7 @@ func (rt *serverRoute) cachedAnswer(ctx context.Context, method string) (result 
 		case ok && l.Uncacheable:
 			return nil, nil, true
 		case !ok && startErr != nil:
-			return nil, rpcError(startErr), false
+			return nil, rt.rpcError(startErr), false
 		case !ok:
 			return nil, nil, true // the Backend errored on the list: let it say so
 		}
@@ -194,14 +194,16 @@ func (rt *serverRoute) backendStarted(initResult json.RawMessage, release func()
 	c.mu.Lock()
 	c.inflight = ch
 	c.mu.Unlock()
+	// Replay is part of the Start (ADR 0004): the state the last process lost
+	// reaches the Backend before any caller can send it a request.
+	ctx, cancel := context.WithTimeout(rt.ctx, rt.srv.StartTimeout)
+	rt.replay(ctx)
 	rt.refreshes.Add(1) // close waits, so no write lands after shutdown
 	go func() {
 		defer rt.refreshes.Done()
 		defer release()
 		defer c.end(ch)
-		ctx, cancel := context.WithTimeout(rt.ctx, rt.srv.StartTimeout)
 		defer cancel()
-		rt.replay(ctx) // the state the last process lost, before anyone waits on the lists
 		rt.refresh(ctx, initResult)
 	}()
 }
@@ -413,7 +415,7 @@ func (rt *serverRoute) request(ctx context.Context, method string, params json.R
 		delete(rt.pending, key)
 		rt.mu.Unlock()
 	}
-	if err := rt.backend.Send(ctx, &jsonrpc.Request{ID: id, Method: method, Params: params}); err != nil {
+	if err := rt.sendBackend(ctx, "", &jsonrpc.Request{ID: id, Method: method, Params: params}); err != nil {
 		forget()
 		return nil, err
 	}

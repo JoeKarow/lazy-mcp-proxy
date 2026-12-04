@@ -4,7 +4,9 @@ package proxy_test
 
 import (
 	"context"
+	"fmt"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -391,6 +393,42 @@ func TestLoggingLevelAndSubscriptionsSurviveAReapAndRestart(t *testing.T) {
 				h.Records("s", "setlevel"), h.Records("s", "subscribe"))
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// Replay is part of the Start (ADR 0004): the restarted Backend hears the
+// level and the subscription before the request that triggered the Start.
+func TestReplayReachesTheBackendBeforeTheTriggeringCall(t *testing.T) {
+	t.Parallel()
+	h := startProxy(t, map[string]fakeSpec{"s": {Args: []string{"--subscribe"}, Idle: reapIdle}})
+	cs := h.Connect("s")
+	ctx := context.Background()
+	if err := cs.SetLoggingLevel(ctx, &mcp.SetLoggingLevelParams{Level: "warning"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cs.Subscribe(ctx, &mcp.SubscribeParams{URI: "file:///watched"}); err != nil {
+		t.Fatal(err)
+	}
+	for cycle := 1; cycle <= 3; cycle++ {
+		waitGone(t, waitStarts(t, h, "s", cycle)[cycle-1].Pgid, 10*time.Second)
+		callText(t, cs, "echo", map[string]any{"text": "again"}) // triggers Start number cycle+1
+		next := waitStarts(t, h, "s", cycle+1)[cycle]
+		data, err := os.ReadFile(h.pidLogPath("s"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var order []string
+		for _, line := range strings.Split(string(data), "\n") {
+			if f := strings.Fields(line); len(f) >= 2 && f[1] == fmt.Sprint(next.Pid) {
+				switch f[0] {
+				case "setlevel", "subscribe", "toolcall":
+					order = append(order, f[0])
+				}
+			}
+		}
+		if got := strings.Join(order, " "); got != "setlevel subscribe toolcall" {
+			t.Fatalf("cycle %d: the restarted Backend received %q, want setlevel, subscribe, then the call", cycle, got)
+		}
 	}
 }
 

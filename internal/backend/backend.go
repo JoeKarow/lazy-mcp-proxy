@@ -64,8 +64,8 @@ func (e *StartError) Error() string {
 // Options configures New.
 type Options struct {
 	Server  *config.Server
-	Logger  *slog.Logger
-	Version string // proxy version, sent as clientInfo.version
+	Logger  *slog.Logger // the Server's own: it already carries server=<name>
+	Version string       // proxy version, sent as clientInfo.version
 
 	// StartTimeout overrides Server.StartTimeout when non-zero.
 	StartTimeout time.Duration
@@ -468,7 +468,7 @@ func (b *Backend) openGateLocked(reason string) {
 	b.lastReason = reason
 	b.lastErr.Store(&reason)
 	b.retryAt.Store(time.Now().Add(delay).UnixNano())
-	b.log.Warn("backend start failed", "server", b.opts.Server.Name, "reason", reason, "retry_in", delay)
+	b.log.Warn("backend start failed", "reason", reason, "retry_in", delay)
 }
 
 // armLocked starts the idle timer; disarmLocked cancels it. A timer that has
@@ -499,7 +499,7 @@ func (b *Backend) reap(gen uint64) {
 	}
 	p := b.beginStopLocked()
 	b.mu.Unlock()
-	b.log.Info("backend reaped", "server", b.opts.Server.Name, "idle", b.opts.Server.Idle)
+	b.log.Info("backend reaped", "idle", b.opts.Server.Idle)
 	b.finishStop(p, true)
 }
 
@@ -649,7 +649,7 @@ func (b *Backend) readLoop(p process) {
 	b.beginStopLocked()
 	b.mu.Unlock()
 	p.kill() // what is left of the group, before a new Start can happen
-	b.log.Warn("backend exited", "server", b.opts.Server.Name, "err", err)
+	b.log.Warn("backend exited", "err", err)
 	if b.opts.OnExit != nil {
 		b.opts.OnExit(err)
 	}
@@ -763,7 +763,7 @@ func (b *Backend) start(ctx context.Context) (process, json.RawMessage, error) {
 			p.kill()
 			return fail(CodeStartFailed, "%v", o.err)
 		}
-		b.log.Info("backend started", "server", name, "pid", p.pid())
+		b.log.Info("backend started", "pid", p.pid())
 		return p, o.result, nil
 	case <-ctx.Done():
 		p.kill()
@@ -803,7 +803,7 @@ func (b *Backend) logStderr(r io.Reader) {
 	for {
 		line, isPrefix, err := br.ReadLine()
 		if len(line) > 0 || isPrefix {
-			b.log.Info("stderr", "server", b.opts.Server.Name, "line", string(line))
+			b.log.Info("stderr", "line", string(line))
 		}
 		for isPrefix && err == nil { // drop the rest of an over-long line
 			_, isPrefix, err = br.ReadLine()

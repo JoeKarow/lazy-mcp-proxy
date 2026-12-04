@@ -28,14 +28,7 @@ var cachedLists = []struct{ method, capability string }{
 	{"resources/templates/list", "resources"},
 }
 
-func isCachedList(method string) bool {
-	for _, l := range cachedLists {
-		if l.method == method {
-			return true
-		}
-	}
-	return false
-}
+func isCachedList(method string) bool { return capabilityOf(method) != "" }
 
 // routeCache is a Server's Cache entry in memory, mirrored to disk by Refresh.
 type routeCache struct {
@@ -46,15 +39,15 @@ type routeCache struct {
 	// of one list after a Backend list_changed), so none loses the other's update.
 	writeMu sync.Mutex
 
-	mu       sync.Mutex
-	entry    *cache.Entry  // replaced whole, never changed in place
-	inflight chan struct{} // closed when the running Refresh ends; nil if none
+	mu         sync.Mutex
+	entry      *cache.Entry  // replaced whole, never changed in place
+	refreshing chan struct{} // closed when the running Refresh ends; nil if none
 	// relisting and relistAgain coalesce Backend list_changed bursts, by list method.
 	relisting   map[string]bool
 	relistAgain map[string]bool
 }
 
-func (c *routeCache) snapshot() *cache.Entry {
+func (c *routeCache) current() *cache.Entry {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.entry
@@ -63,8 +56,8 @@ func (c *routeCache) snapshot() *cache.Entry {
 // end finishes the Refresh that owns ch.
 func (c *routeCache) end(ch chan struct{}) {
 	c.mu.Lock()
-	if c.inflight == ch {
-		c.inflight = nil
+	if c.refreshing == ch {
+		c.refreshing = nil
 	}
 	c.mu.Unlock()
 	close(ch)
@@ -99,16 +92,33 @@ func (rt *serverRoute) listStale(method string) func(*cache.Entry) bool {
 	}
 }
 
-// advertised reports whether the initialize result's capabilities include name.
-func advertised(initResult json.RawMessage, name string) bool {
+// capabilities are the capabilities of an initialize result, by name.
+type capabilities map[string]json.RawMessage
+
+// parseCapabilities reads an initialize result's capabilities; an unreadable
+// result has none.
+func parseCapabilities(initResult json.RawMessage) capabilities {
 	var got struct {
-		Capabilities map[string]json.RawMessage `json:"capabilities"`
+		Capabilities capabilities `json:"capabilities"`
 	}
 	if json.Unmarshal(initResult, &got) != nil {
-		return false
+		return nil
 	}
-	_, ok := got.Capabilities[name]
+	return got.Capabilities
+}
+
+// advertised reports whether the capabilities include name.
+func (c capabilities) advertised(name string) bool {
+	_, ok := c[name]
 	return ok
+}
+
+// listChanged reports whether the capability name declares listChanged.
+func (c capabilities) listChanged(name string) bool {
+	var got struct {
+		ListChanged bool `json:"listChanged"`
+	}
+	return json.Unmarshal(c[name], &got) == nil && got.ListChanged
 }
 
 // cachedAnswer answers method ("initialize" or a list) for a client. A part
@@ -119,17 +129,17 @@ func advertised(initResult json.RawMessage, name string) bool {
 // could not fill.
 func (rt *serverRoute) cachedAnswer(ctx context.Context, method string) (result json.RawMessage, rerr *jsonrpc.Error, forward bool) {
 	var startErr error
-	e := rt.cache.snapshot()
+	e := rt.cache.current()
 	if rt.initializeStale(e) {
 		startErr = rt.refreshWait(ctx, rt.initializeStale)
-		if e = rt.cache.snapshot(); e == nil {
+		if e = rt.cache.current(); e == nil {
 			return nil, rt.rpcError(startErr), false // cold fill failed: nothing to serve
 		}
 	}
 	if method == methodInitialize {
 		return e.Initialize, nil, false
 	}
-	if !advertised(e.Initialize, capabilityOf(method)) {
+	if !parseCapabilities(e.Initialize).advertised(capabilityOf(method)) {
 		return nil, rt.rpcErr(jsonrpc.CodeMethodNotFound, "method not found: "+method), false
 	}
 	l, ok := e.Lists[method]
@@ -140,7 +150,7 @@ func (rt *serverRoute) cachedAnswer(ctx context.Context, method string) (result 
 		if startErr == nil {
 			startErr = rt.refreshWait(ctx, rt.listStale(method))
 		}
-		l, ok = rt.cache.snapshot().Lists[method]
+		l, ok = rt.cache.current().Lists[method]
 		switch {
 		case ok && l.Uncacheable:
 			return nil, nil, true
@@ -165,7 +175,7 @@ func (rt *serverRoute) refreshWait(ctx context.Context, stale func(*cache.Entry)
 	defer release() // the hold keeps the Backend up for the wait
 	c := &rt.cache
 	c.mu.Lock()
-	if ch := c.inflight; ch != nil {
+	if ch := c.refreshing; ch != nil {
 		c.mu.Unlock()
 		select {
 		case <-ch:
@@ -179,7 +189,7 @@ func (rt *serverRoute) refreshWait(ctx context.Context, stale func(*cache.Entry)
 		return nil
 	}
 	ch := make(chan struct{})
-	c.inflight = ch
+	c.refreshing = ch
 	c.mu.Unlock()
 	defer c.end(ch)
 	rt.refresh(ctx, rt.backend.InitializeResult())
@@ -192,7 +202,7 @@ func (rt *serverRoute) backendStarted(initResult json.RawMessage, release func()
 	c := &rt.cache
 	ch := make(chan struct{})
 	c.mu.Lock()
-	c.inflight = ch
+	c.refreshing = ch
 	c.mu.Unlock()
 	// Replay is part of the Start (ADR 0004): the state the last process lost
 	// reaches the Backend before any caller can send it a request.
@@ -218,14 +228,15 @@ func (rt *serverRoute) refresh(ctx context.Context, initResult json.RawMessage) 
 	rt.cache.writeMu.Lock()
 	defer rt.cache.writeMu.Unlock()
 	now := rt.p.now()
-	prev := rt.cache.snapshot()
+	prev := rt.cache.current()
 	next := &cache.Entry{Initialize: initResult, InitializedAt: now, Lists: map[string]cache.List{}}
 	if prev != nil {
 		next = prev.Clone()
 		next.Initialize, next.InitializedAt = initResult, now
 	}
+	caps := parseCapabilities(initResult)
 	for _, l := range cachedLists {
-		if !advertised(initResult, l.capability) {
+		if !caps.advertised(l.capability) {
 			delete(next.Lists, l.method)
 			continue
 		}
@@ -254,9 +265,10 @@ func (rt *serverRoute) commit(prev, next *cache.Entry) {
 	if prev == nil {
 		return // a cold fill: no Session has seen anything yet
 	}
+	caps := parseCapabilities(next.Initialize)
 	for _, l := range cachedLists {
 		notification, ok := listChangedNotification(l.method)
-		if ok && listsDiffer(prev.Lists[l.method], next.Lists[l.method]) && listChangedDeclared(next.Initialize, l.capability) {
+		if ok && listsDiffer(prev.Lists[l.method], next.Lists[l.method]) && caps.listChanged(l.capability) {
 			rt.broadcast(notification, nil)
 		}
 	}
@@ -307,17 +319,6 @@ func canonicalJSON(raw json.RawMessage) string {
 	return string(out)
 }
 
-// listChangedDeclared reports whether the initialize result's capabilities
-// declare listChanged for name.
-func listChangedDeclared(initResult json.RawMessage, name string) bool {
-	var got struct {
-		Capabilities map[string]struct {
-			ListChanged bool `json:"listChanged"`
-		} `json:"capabilities"`
-	}
-	return json.Unmarshal(initResult, &got) == nil && got.Capabilities[name].ListChanged
-}
-
 // backendListChanged handles a Backend's own list_changed: the proxy refetches
 // that list itself. A burst coalesces: while one refetch runs, further
 // notifications only mark it to run once more.
@@ -357,8 +358,8 @@ func (rt *serverRoute) relist(method string) {
 	c := &rt.cache
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	prev := c.snapshot()
-	if prev == nil || !advertised(prev.Initialize, capabilityOf(method)) {
+	prev := c.current()
+	if prev == nil || !parseCapabilities(prev.Initialize).advertised(capabilityOf(method)) {
 		return // nothing cached yet: the Start's Refresh fills it
 	}
 	ctx, cancel := context.WithTimeout(rt.ctx, rt.srv.StartTimeout)
@@ -408,11 +409,11 @@ func (rt *serverRoute) request(ctx context.Context, method string, params json.R
 	key := id.Raw().(int64)
 	ch := make(chan *jsonrpc.Response, 1)
 	rt.mu.Lock()
-	rt.pending[key] = &pendingCall{key: key, internal: ch}
+	rt.inFlight[key] = &inFlightCall{key: key, internal: ch}
 	rt.mu.Unlock()
 	forget := func() {
 		rt.mu.Lock()
-		delete(rt.pending, key)
+		delete(rt.inFlight, key)
 		rt.mu.Unlock()
 	}
 	if err := rt.sendBackend(ctx, "", &jsonrpc.Request{ID: id, Method: method, Params: params}); err != nil {

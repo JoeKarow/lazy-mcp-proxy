@@ -114,7 +114,7 @@ func New(opts Options) (*Proxy, error) {
 		p.log.Info("server configured", "server", s)
 		p.routes[s.Name] = newServerRoute(p, s)
 	}
-	// Residents start in the background, so boot and HTTP readiness never wait
+	// Residents start in the background, so proxy startup and HTTP readiness never wait
 	// on them (ADR 0004); Close ends the loop.
 	for _, rt := range p.routes {
 		if rt.srv.Resident() {

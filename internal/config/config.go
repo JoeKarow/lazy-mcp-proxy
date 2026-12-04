@@ -43,7 +43,7 @@ type Server struct {
 	CacheMaxAge  time.Duration
 }
 
-// Resident reports whether the Server's Backend starts at boot and is never reaped.
+// Resident reports whether the Server's Backend starts at proxy startup and is never reaped.
 func (s *Server) Resident() bool { return !s.Lazy }
 
 // Config is a validated servers.json.

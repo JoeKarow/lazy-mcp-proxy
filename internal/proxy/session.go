@@ -43,10 +43,10 @@ type session struct {
 	// Client capabilities a Backend request may need, from its initialize.
 	roots, elicitation atomic.Bool
 
-	mu     sync.Mutex
-	active int // HTTP requests in progress, GET streams included
-	timer  *time.Timer
-	closed bool
+	mu           sync.Mutex
+	openRequests int // HTTP requests in progress, GET streams included
+	timer        *time.Timer
+	closed       bool
 }
 
 // serveMCP handles every request to /servers/<name>/mcp.
@@ -215,7 +215,7 @@ func (s *session) serve(w http.ResponseWriter, r *http.Request, body []byte) {
 		s.route.writeRPCError(w, http.StatusNotFound, nil, codeUnknownSession, "session not found")
 		return
 	}
-	s.active++
+	s.openRequests++
 	s.mu.Unlock()
 	defer s.end()
 	if body != nil {
@@ -228,7 +228,7 @@ func (s *session) serve(w http.ResponseWriter, r *http.Request, body []byte) {
 func (s *session) end() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.active--
+	s.openRequests--
 	if s.timer != nil && !s.closed {
 		s.timer.Reset(s.route.p.timing.SessionExpiry)
 	}
@@ -238,7 +238,7 @@ func (s *session) end() {
 // open stream. A request in progress postpones it to that request's end.
 func (s *session) expire() {
 	s.mu.Lock()
-	idle := s.active == 0
+	idle := s.openRequests == 0
 	s.mu.Unlock()
 	if idle {
 		s.route.log.Info("session expired", "session", s.id)
@@ -331,7 +331,7 @@ func (s *session) readLoop() {
 			// The entry was settled when the Session was minted; answer it
 			// as it stands, with no wait and no Backend.
 			s.recordCapabilities(req.Params)
-			s.reply(&jsonrpc.Response{ID: req.ID, Result: s.route.cache.snapshot().Initialize})
+			s.reply(&jsonrpc.Response{ID: req.ID, Result: s.route.cache.current().Initialize})
 		case req.Method == "ping":
 			s.reply(&jsonrpc.Response{ID: req.ID, Result: json.RawMessage(`{}`)})
 		case isCachedList(req.Method) && !hasCursor(req.Params):

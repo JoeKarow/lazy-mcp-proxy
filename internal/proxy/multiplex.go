@@ -92,7 +92,7 @@ func (rt *serverRoute) target(capability string) *session {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	var sole *session
-	for _, c := range rt.pending {
+	for _, c := range rt.inFlight {
 		if c.sess == nil || c.cancelled { // the proxy's own, or abandoned
 			continue
 		}
@@ -194,7 +194,7 @@ func (rt *serverRoute) serverCallTimedOut(c *serverCall) {
 // In flight to answer for: the call that triggered them has ended.
 func (rt *serverRoute) settle(s *session) {
 	rt.mu.Lock()
-	for _, c := range rt.pending {
+	for _, c := range rt.inFlight {
 		if c.sess == s && !c.cancelled {
 			rt.mu.Unlock()
 			return
@@ -248,8 +248,8 @@ func (rt *serverRoute) clientCancelled(s *session, params json.RawMessage) {
 		rt.mu.Unlock()
 		return
 	}
-	var call *pendingCall
-	for _, c := range rt.pending {
+	var call *inFlightCall
+	for _, c := range rt.inFlight {
 		if c.sess == s && c.clientID == id && !c.cancelled {
 			call = c
 			break
@@ -266,15 +266,15 @@ func (rt *serverRoute) clientCancelled(s *session, params json.RawMessage) {
 }
 
 // markCancelledLocked starts the grace of a call whose client gave up on it.
-func (rt *serverRoute) markCancelledLocked(c *pendingCall) {
+func (rt *serverRoute) markCancelledLocked(c *inFlightCall) {
 	c.cancelled = true
 	c.grace = time.AfterFunc(rt.p.timing.CancelGrace, func() { rt.graceEnded(c) })
 }
 
 // graceEnded releases a cancelled request whose Backend never replied.
-func (rt *serverRoute) graceEnded(c *pendingCall) {
+func (rt *serverRoute) graceEnded(c *inFlightCall) {
 	rt.mu.Lock()
-	if rt.pending[c.key] != c {
+	if rt.inFlight[c.key] != c {
 		rt.mu.Unlock()
 		return
 	}
@@ -285,7 +285,7 @@ func (rt *serverRoute) graceEnded(c *pendingCall) {
 }
 
 // sendCancel tells the Backend to cancel a call, under the Backend's id.
-func (rt *serverRoute) sendCancel(c *pendingCall, reason string) {
+func (rt *serverRoute) sendCancel(c *inFlightCall, reason string) {
 	params := cancelParams(c.key, reason)
 	if err := rt.sendBackend(context.Background(), c.sess.id, &jsonrpc.Request{Method: methodCancelled, Params: params}); err != nil {
 		rt.log.Debug("cancel not sent to the backend", "err", err)
@@ -323,8 +323,8 @@ func idFromParams(params json.RawMessage) (jsonrpc.ID, bool) {
 func (rt *serverRoute) sessionEnded(s *session) {
 	// A request still waiting for a Backend sees its ctx end with the Session.
 	rt.mu.Lock()
-	var cancelled []*pendingCall
-	for _, c := range rt.pending {
+	var cancelled []*inFlightCall
+	for _, c := range rt.inFlight {
 		if c.sess == s && !c.cancelled {
 			rt.markCancelledLocked(c)
 			cancelled = append(cancelled, c)

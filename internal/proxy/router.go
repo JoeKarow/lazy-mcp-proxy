@@ -35,12 +35,12 @@ type serverRoute struct {
 
 	mu       sync.Mutex
 	sessions map[string]*session
-	pending  map[int64]*pendingCall // Backend request id -> originator
+	inFlight map[int64]*inFlightCall // Backend request id -> originator
 	// waiting holds the requests still waiting for a Backend to be acquired,
 	// so a cancel that arrives before the send can stop them.
 	waiting  map[callKey]context.CancelFunc
-	tokens   map[string]*pendingCall // remapped progress token -> originator
-	srvCalls map[callKey]*serverCall // Backend requests to Sessions, by Session and id sent
+	tokens   map[string]*inFlightCall // remapped progress token -> originator
+	srvCalls map[callKey]*serverCall  // Backend requests to Sessions, by Session and id sent
 	srvByID  map[jsonrpc.ID]*serverCall
 	level    json.RawMessage // the last logging/setLevel params, replayed on Start
 	subs     map[string]map[*session]struct{}
@@ -52,10 +52,10 @@ type callKey struct {
 	id   jsonrpc.ID
 }
 
-// pendingCall is a request sent to the Backend and not yet answered. A
+// inFlightCall is a request sent to the Backend and not yet answered. A
 // cancelled one stays In flight (its hold kept) until the Backend replies or
 // the cancel grace passes; its reply is then dropped.
-type pendingCall struct {
+type inFlightCall struct {
 	sess     *session
 	clientID jsonrpc.ID
 	key      int64           // the Backend's id for it
@@ -75,7 +75,7 @@ type pendingCall struct {
 
 // answer delivers the Backend's response (or its loss) to whoever waits. The
 // call has left the table, so its fields are settled.
-func (c *pendingCall) answer(resp *jsonrpc.Response) {
+func (c *inFlightCall) answer(resp *jsonrpc.Response) {
 	if c.internal != nil {
 		c.internal <- resp // buffered: never blocks
 		return
@@ -99,9 +99,9 @@ func newServerRoute(p *Proxy, srv *config.Server) *serverRoute {
 		srv:      srv,
 		log:      p.log.With("server", srv.Name),
 		sessions: map[string]*session{},
-		pending:  map[int64]*pendingCall{},
+		inFlight: map[int64]*inFlightCall{},
 		waiting:  map[callKey]context.CancelFunc{},
-		tokens:   map[string]*pendingCall{},
+		tokens:   map[string]*inFlightCall{},
 		srvCalls: map[callKey]*serverCall{},
 		srvByID:  map[jsonrpc.ID]*serverCall{},
 		subs:     map[string]map[*session]struct{}{},
@@ -110,7 +110,7 @@ func newServerRoute(p *Proxy, srv *config.Server) *serverRoute {
 	rt.initCache()
 	rt.backend = backend.New(backend.Options{
 		Server:    srv,
-		Logger:    p.log,
+		Logger:    rt.log,
 		Version:   p.version,
 		OnMessage: rt.fromBackend,
 		OnStart:   rt.backendStarted,
@@ -149,7 +149,7 @@ func (rt *serverRoute) forward(s *session, req *jsonrpc.Request) {
 	release, err := rt.acquire(ctx)
 	id := rt.backend.NextID()
 	params, token, origTok := rt.remapToken(req.Params)
-	call := &pendingCall{
+	call := &inFlightCall{
 		sess: s, clientID: req.ID, key: id.Raw().(int64), release: release,
 		token: token, origTok: origTok, after: rt.recordOnSuccess(s, req),
 	}
@@ -158,7 +158,7 @@ func (rt *serverRoute) forward(s *session, req *jsonrpc.Request) {
 	delete(rt.waiting, wait)
 	abandoned := ctx.Err() != nil // cancelled, or its Session ended
 	if err == nil && !abandoned {
-		rt.pending[call.key] = call
+		rt.inFlight[call.key] = call
 		if token != "" {
 			rt.tokens[token] = call
 		}
@@ -211,20 +211,20 @@ func (rt *serverRoute) sendBackend(ctx context.Context, sid string, msg jsonrpc.
 	return rt.backend.Send(ctx, msg)
 }
 
-// take removes a pending call from the table (and its progress token), or
+// take removes an In flight call from the table (and its progress token), or
 // returns nil when something else already did.
-func (rt *serverRoute) take(key int64) *pendingCall {
+func (rt *serverRoute) take(key int64) *inFlightCall {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	return rt.takeLocked(key)
 }
 
-func (rt *serverRoute) takeLocked(key int64) *pendingCall {
-	call, ok := rt.pending[key]
+func (rt *serverRoute) takeLocked(key int64) *inFlightCall {
+	call, ok := rt.inFlight[key]
 	if !ok {
 		return nil
 	}
-	delete(rt.pending, key)
+	delete(rt.inFlight, key)
 	if call.token != "" {
 		delete(rt.tokens, call.token)
 	}
@@ -268,9 +268,9 @@ func (rt *serverRoute) fromBackend(msg jsonrpc.Message) {
 // Its requests to Sessions are cancelled toward them.
 func (rt *serverRoute) backendExited(error) {
 	rt.mu.Lock()
-	calls := rt.pending
-	rt.pending = map[int64]*pendingCall{}
-	rt.tokens = map[string]*pendingCall{}
+	calls := rt.inFlight
+	rt.inFlight = map[int64]*inFlightCall{}
+	rt.tokens = map[string]*inFlightCall{}
 	srvCalls := rt.dropServerCallsLocked(func(*serverCall) bool { return true })
 	rt.mu.Unlock()
 	for _, call := range calls {

@@ -181,9 +181,16 @@ func (rt *serverRoute) subscribe(s *session, req *jsonrpc.Request) {
 			}
 		})
 	case subWait:
+		ctx, end := rt.ledger.Wait(s.ctx, s, req.ID)
+		defer end()
 		select {
 		case <-pending.done:
-		case <-s.ctx.Done():
+		case <-ctx.Done():
+			// Cancelled by the client (no reply) or the Session ended: stop
+			// wanting the URI.
+			if rt.replay.unsubscribe(s.id, uri) {
+				go rt.unsubscribeBackend(uri)
+			}
 			return
 		}
 		s.reply(&jsonrpc.Response{ID: req.ID, Result: subscribeResult(pending.rerr), Error: pending.rerr})

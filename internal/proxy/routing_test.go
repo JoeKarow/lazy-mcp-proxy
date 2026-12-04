@@ -447,6 +447,32 @@ func TestEndingASessionAfterAReapSendsNothingToTheStoppedBackend(t *testing.T) {
 	}
 }
 
+func TestCancellingASubscribeThatWaitsOnAPendingOneStopsTheWait(t *testing.T) {
+	t.Parallel()
+	const uri = "file:///watched"
+	h := startProxy(t, map[string]fakeSpec{"s": {Args: []string{"--subscribe", "--slow-subscribe", "1500ms"}, Idle: "1m"}})
+	a, b := h.Connect("s"), h.Connect("s")
+	subscribeA := make(chan error, 1)
+	go func() { subscribeA <- a.Subscribe(context.Background(), &mcp.SubscribeParams{URI: uri}) }()
+	h.waitRecords("s", "subscribe", 1) // A's subscribe is with the Backend, pending
+
+	ctx, cancel := context.WithCancel(context.Background())
+	subscribeB := make(chan error, 1)
+	go func() { subscribeB <- b.Subscribe(ctx, &mcp.SubscribeParams{URI: uri}) }()
+	time.Sleep(200 * time.Millisecond) // B is waiting on A's
+	cancel()
+	if err := <-subscribeB; err == nil {
+		t.Fatal("the cancelled subscribe succeeded")
+	}
+	if err := <-subscribeA; err != nil {
+		t.Fatal(err)
+	}
+	_ = a.Close() // B was not left holding the URI, so the last holder is gone
+	if r := h.waitRecords("s", "unsubscribe", 1); r[0].Arg != uri {
+		t.Fatalf("unsubscribed %q, want %q", r[0].Arg, uri)
+	}
+}
+
 func TestResourceUpdatedGoesToSubscribersAndEndingASessionUnsubscribes(t *testing.T) {
 	t.Parallel()
 	const uri = "file:///watched"

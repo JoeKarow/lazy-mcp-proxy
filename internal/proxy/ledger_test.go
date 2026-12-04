@@ -787,6 +787,24 @@ func TestLedgerCancelBeforeSend(t *testing.T) {
 	}
 }
 
+func TestLedgerCancelOfAWaitEndsItWithoutAReply(t *testing.T) {
+	e := newLedgerEnv(t)
+	s := newSess("a")
+	ctx, end := e.l.Wait(context.Background(), s, cid(1))
+	e.l.ClientCancelled(s, cid(1), "")
+	if ctx.Err() == nil {
+		t.Fatal("a cancel did not end the wait")
+	}
+	end()
+	e.l.ClientCancelled(s, cid(1), "") // after the wait: nothing registered, nothing to do
+	if n := len(e.out.backendRequests(methodCancelled)); n != 0 || len(e.out.sessionResponses(s)) != 0 {
+		t.Fatalf("a cancelled wait sent %d cancels to the Backend and %d replies", n, len(e.out.sessionResponses(s)))
+	}
+	if len(e.l.waiting) != 0 {
+		t.Fatal("the wait stayed registered after end")
+	}
+}
+
 func TestLedgerSessionEndingWhileWaitingAbandonsTheRequest(t *testing.T) {
 	e := newLedgerEnv(t)
 	e.be.gate = make(chan struct{})

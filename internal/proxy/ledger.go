@@ -228,12 +228,9 @@ func (l *ledger) answerBackend(id jsonrpc.ID, result json.RawMessage, rerr error
 // be delivered (cancelled, abandoned, dropped after its grace). It runs after
 // the ledger unlocks and before the Session is answered.
 func (l *ledger) Forward(ctx context.Context, s ledgerSession, req *jsonrpc.Request, done func(*jsonrpc.Response)) {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
 	wait := callKey{s.ID(), req.ID}
-	l.mu.Lock()
-	l.waiting[wait] = cancel
-	l.mu.Unlock()
+	ctx, cancel := l.register(ctx, wait)
+	defer cancel()
 
 	release, err := l.be.Acquire(ctx)
 	if release == nil {
@@ -271,6 +268,30 @@ func (l *ledger) Forward(ctx context.Context, s ledgerSession, req *jsonrpc.Requ
 			l.end(c, &jsonrpc.Response{Error: backendRPCError(l.server, err)})
 		}
 	}
+}
+
+// Wait lets a Session's request that waits on something other than the Backend
+// (a shared pending subscribe) be cancelled by the client: ClientCancelled ends
+// the returned ctx, and the request is never answered. end must be called when
+// the wait is over.
+func (l *ledger) Wait(ctx context.Context, s ledgerSession, id jsonrpc.ID) (context.Context, func()) {
+	key := callKey{s.ID(), id}
+	ctx, cancel := l.register(ctx, key)
+	return ctx, func() {
+		l.mu.Lock()
+		delete(l.waiting, key)
+		l.mu.Unlock()
+		cancel()
+	}
+}
+
+// register records a request as waiting, so a client cancel ends the ctx.
+func (l *ledger) register(ctx context.Context, key callKey) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+	l.mu.Lock()
+	l.waiting[key] = cancel
+	l.mu.Unlock()
+	return ctx, cancel
 }
 
 // end finishes a session call that has left the table (or never entered it):

@@ -17,6 +17,7 @@ package proxy_test
 //	--prompts          register a prompt, so prompts are advertised
 //	--fail-start-after N  exit 1 when the pid log already holds N starts
 //	--subscribe        advertise resources/subscribe (and an empty resources list)
+//	--slow-subscribe D resources/subscribe takes D to answer (with --subscribe)
 //	--no-list-changed  advertise tools without listChanged (the SDK then never
 //	                   emits tools/list_changed)
 //	--poke             register the poke tool
@@ -148,6 +149,7 @@ func runFake(args []string) {
 	noListChanged := fs.Bool("no-list-changed", false, "")
 	poke := fs.Bool("poke", false, "")
 	grow := fs.Bool("grow", false, "")
+	slowSubscribe := fs.Duration("slow-subscribe", 0, "")
 	slowList := fs.Duration("slow-list", 0, "")
 	slowAfter := fs.Int("slow-list-after", 0, "")
 	failListAfter := fs.Int("fail-list-after", -1, "")
@@ -207,6 +209,7 @@ func runFake(args []string) {
 		sopts.HasResources = true
 		sopts.SubscribeHandler = func(_ context.Context, r *mcp.SubscribeRequest) error {
 			record("subscribe", r.Params.URI)
+			time.Sleep(*slowSubscribe)
 			return nil
 		}
 		sopts.UnsubscribeHandler = func(_ context.Context, r *mcp.UnsubscribeRequest) error {

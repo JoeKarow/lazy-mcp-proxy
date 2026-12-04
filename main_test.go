@@ -165,6 +165,9 @@ func (r *running) url(path string) string { return fmt.Sprintf("http://127.0.0.1
 // stop sends SIGTERM and expects a clean exit.
 func (r *running) stop(t *testing.T) {
 	t.Helper()
+	// Idle keep-alive connections of ours (a speculative dial never used) would
+	// hold the server's graceful shutdown for its whole 5s timeout.
+	http.DefaultClient.CloseIdleConnections()
 	if err := r.cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
@@ -179,6 +182,7 @@ func (r *running) stop(t *testing.T) {
 }
 
 func TestFourFlagsServe(t *testing.T) {
+	t.Parallel()
 	r := start(t, "debug", writeConfig(t, goodConfig))
 
 	resp, err := http.Get(r.url("/status"))
@@ -240,6 +244,7 @@ func TestFourFlagsServe(t *testing.T) {
 }
 
 func TestLogLevelIsCaseInsensitiveAndDefaultsToInfo(t *testing.T) {
+	t.Parallel()
 	cfg := writeConfig(t, goodConfig)
 
 	r := start(t, "", cfg)
@@ -261,6 +266,7 @@ func TestLogLevelIsCaseInsensitiveAndDefaultsToInfo(t *testing.T) {
 }
 
 func TestStartupFailures(t *testing.T) {
+	t.Parallel()
 	good := writeConfig(t, goodConfig)
 	bad := writeConfig(t, `{"mcpServers":{"Bad Name":{"command":"x","args":["`+secret+`"]},"b":{"env":{"K":"`+secret+`"}}}}`)
 	notJSON := writeConfig(t, `{"mcpServers": `+secret)

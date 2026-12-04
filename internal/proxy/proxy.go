@@ -36,6 +36,9 @@ type Options struct {
 	SessionExpiry time.Duration
 	// CancelGrace is how long a cancelled request stays In flight. Default 30s.
 	CancelGrace time.Duration
+	// ServerRequestTimeout is how long a Backend's request to a Session may
+	// go unanswered before it is errored with -32012. Default 10 min.
+	ServerRequestTimeout time.Duration
 	// BackoffBase and BackoffMax bound the failed-Start gate: base, 2x base,
 	// 4x base ... capped at max. Defaults 1s and 60s.
 	BackoffBase time.Duration
@@ -55,9 +58,11 @@ type Options struct {
 type Timing struct {
 	SessionExpiry time.Duration
 	CancelGrace   time.Duration
-	BackoffBase   time.Duration
-	BackoffMax    time.Duration
-	StopWait      time.Duration
+	// ServerRequestTimeout is how long a Backend request to a Session may go unanswered.
+	ServerRequestTimeout time.Duration
+	BackoffBase          time.Duration
+	BackoffMax           time.Duration
+	StopWait             time.Duration
 }
 
 // Proxy is the HTTP handler for every configured Server.
@@ -88,11 +93,12 @@ func New(opts Options) (*Proxy, error) {
 		version: opts.Version,
 		now:     opts.Now,
 		timing: Timing{
-			SessionExpiry: orDefault(opts.SessionExpiry, time.Hour),
-			CancelGrace:   orDefault(opts.CancelGrace, 30*time.Second),
-			BackoffBase:   orDefault(opts.BackoffBase, time.Second),
-			BackoffMax:    orDefault(opts.BackoffMax, time.Minute),
-			StopWait:      orDefault(opts.StopWait, backend.DefaultStopWait),
+			SessionExpiry:        orDefault(opts.SessionExpiry, time.Hour),
+			CancelGrace:          orDefault(opts.CancelGrace, 30*time.Second),
+			ServerRequestTimeout: orDefault(opts.ServerRequestTimeout, 10*time.Minute),
+			BackoffBase:          orDefault(opts.BackoffBase, time.Second),
+			BackoffMax:           orDefault(opts.BackoffMax, time.Minute),
+			StopWait:             orDefault(opts.StopWait, backend.DefaultStopWait),
 		},
 	}
 	if p.log == nil {

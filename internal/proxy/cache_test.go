@@ -247,16 +247,17 @@ func TestChangedArgOrEnvValueIsANewCacheEntry(t *testing.T) {
 func TestPaginatedListIsForwardedNotCached(t *testing.T) {
 	h := startProxy(t, map[string]fakeSpec{"s": {Args: []string{"--tools", "3", "--page-size", "4"}, Idle: reapIdle}})
 	first := listTools(t, h.Connect("s"))
-	if len(first) != 10 {
-		t.Fatalf("%d tools over the pages, want 10", len(first))
+	const want = fakeTools + 3 // plus --tools 3
+	if len(first) != want {
+		t.Fatalf("%d tools over the pages, want %d", len(first), want)
 	}
 	start := waitStarts(t, h, "s", 1)[0]
 	waitGone(t, start.Pgid, 10*time.Second)
 
 	cs := h.Connect("s") // initialize is cached
 	wantStarts(t, h, "s", 1)
-	if got := listTools(t, cs); len(got) != 10 {
-		t.Fatalf("%d tools on the second listing, want 10", len(got))
+	if got := listTools(t, cs); len(got) != want {
+		t.Fatalf("%d tools on the second listing, want %d", len(got), want)
 	}
 	wantStarts(t, h, "s", 2) // the list had to go to a Backend
 }

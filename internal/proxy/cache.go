@@ -198,6 +198,7 @@ func (rt *serverRoute) backendStarted(initResult json.RawMessage, release func()
 		defer c.end(ch)
 		ctx, cancel := context.WithTimeout(rt.ctx, rt.srv.StartTimeout)
 		defer cancel()
+		rt.replay(ctx) // the state the last process lost, before anyone waits on the lists
 		rt.refresh(ctx, initResult)
 	}()
 }
@@ -239,7 +240,7 @@ func (rt *serverRoute) refresh(ctx context.Context, initResult json.RawMessage) 
 
 // fetchList requests the first page of a list from the Backend.
 func (rt *serverRoute) fetchList(ctx context.Context, method string, now time.Time) (cache.List, error) {
-	resp, err := rt.request(ctx, method)
+	resp, err := rt.request(ctx, method, nil)
 	if err != nil {
 		return cache.List{}, err
 	}
@@ -257,20 +258,20 @@ func (rt *serverRoute) fetchList(ctx context.Context, method string, now time.Ti
 }
 
 // request is a request of the proxy's own to the running Backend, answered
-// through the same id remap as a Session's.
-func (rt *serverRoute) request(ctx context.Context, method string) (*jsonrpc.Response, error) {
+// through the same id remap as a Session's. It takes no hold.
+func (rt *serverRoute) request(ctx context.Context, method string, params json.RawMessage) (*jsonrpc.Response, error) {
 	id := rt.backend.NextID()
 	key := id.Raw().(int64)
 	ch := make(chan *jsonrpc.Response, 1)
 	rt.mu.Lock()
-	rt.pending[key] = pendingCall{internal: ch}
+	rt.pending[key] = &pendingCall{key: key, internal: ch}
 	rt.mu.Unlock()
 	forget := func() {
 		rt.mu.Lock()
 		delete(rt.pending, key)
 		rt.mu.Unlock()
 	}
-	if err := rt.backend.Send(ctx, &jsonrpc.Request{ID: id, Method: method}); err != nil {
+	if err := rt.backend.Send(ctx, &jsonrpc.Request{ID: id, Method: method, Params: params}); err != nil {
 		forget()
 		return nil, err
 	}

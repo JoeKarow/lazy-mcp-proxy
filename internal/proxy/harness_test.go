@@ -212,15 +212,103 @@ func (h *harness) Connect(name string) *mcp.ClientSession {
 
 // TryConnect is Connect that returns the error instead of failing the test.
 func (h *harness) TryConnect(name string) (*mcp.ClientSession, error) {
+	return h.tryConnectWith(name, mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0"}, nil), false)
+}
+
+// ConnectWith is Connect for a client the test built (roots, handlers).
+// noStream skips the standalone GET stream, so the Session can receive
+// nothing but replies.
+func (h *harness) ConnectWith(name string, client *mcp.Client, noStream bool) *mcp.ClientSession {
+	h.t.Helper()
+	cs, err := h.tryConnectWith(name, client, noStream)
+	if err != nil {
+		h.t.Fatalf("connect %s: %v", name, err)
+	}
+	return cs
+}
+
+func (h *harness) tryConnectWith(name string, client *mcp.Client, noStream bool) (*mcp.ClientSession, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0"}, nil)
-	cs, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: h.URL(name)}, nil)
+	cs, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: h.URL(name), DisableStandaloneSSE: noStream}, nil)
 	if err != nil {
 		return nil, err
 	}
 	h.t.Cleanup(func() { _ = cs.Close() })
 	return cs, nil
+}
+
+// waitStreams waits until n GET streams are open, as /status reports, plus a
+// moment for the last one to register with its Session.
+func (h *harness) waitStreams(n int) {
+	h.t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, err := http.Get(h.Server.URL + "/status")
+		if err != nil {
+			h.t.Fatal(err)
+		}
+		var st struct {
+			Active int `json:"active_sse_connections"`
+		}
+		err = json.NewDecoder(resp.Body).Decode(&st)
+		resp.Body.Close()
+		if err != nil {
+			h.t.Fatal(err)
+		}
+		if st.Active >= n {
+			time.Sleep(100 * time.Millisecond)
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	h.t.Fatalf("fewer than %d GET streams open", n)
+}
+
+// fakeRecord is one line the fake wrote about something it received.
+type fakeRecord struct {
+	Pid int
+	Arg string
+}
+
+// Records returns what the fakes of a Server logged under kind ("setlevel",
+// "subscribe", "unsubscribe", "cancelled"), oldest first.
+func (h *harness) Records(name, kind string) []fakeRecord {
+	h.t.Helper()
+	data, err := os.ReadFile(h.pidLogPath(name))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	var out []fakeRecord
+	for _, line := range strings.Split(string(data), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 2 || f[0] != kind {
+			continue
+		}
+		r := fakeRecord{Pid: atoi(h.t, f[1])}
+		if len(f) > 2 {
+			r.Arg = f[2]
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+// waitRecords polls until the fakes have logged at least n lines of kind.
+func (h *harness) waitRecords(name, kind string, n int) []fakeRecord {
+	h.t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if r := h.Records(name, kind); len(r) >= n {
+			return r
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	h.t.Fatalf("fewer than %d %q records for %s: %v", n, kind, name, h.Records(name, kind))
+	return nil
 }
 
 // callText calls a tool and returns its text content.

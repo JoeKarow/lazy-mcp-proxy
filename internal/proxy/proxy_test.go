@@ -244,12 +244,12 @@ func TestLogsNeverContainConfigValues(t *testing.T) {
 func TestOptionsTimingDefaults(t *testing.T) {
 	p := newProxy(t, proxy.Options{})
 	got := p.Timing()
-	want := proxy.Timing{SessionExpiry: time.Hour, CancelGrace: 30 * time.Second, BackoffBase: time.Second, BackoffMax: time.Minute, StopWait: 5 * time.Second}
+	want := proxy.Timing{SessionExpiry: time.Hour, CancelGrace: 30 * time.Second, ServerRequestTimeout: 10 * time.Minute, BackoffBase: time.Second, BackoffMax: time.Minute, StopWait: 5 * time.Second}
 	if got != want {
 		t.Errorf("Timing() = %+v, want %+v", got, want)
 	}
-	p = newProxy(t, proxy.Options{SessionExpiry: time.Second, CancelGrace: time.Millisecond, BackoffBase: time.Millisecond, BackoffMax: 2 * time.Millisecond, StopWait: time.Second})
-	want = proxy.Timing{SessionExpiry: time.Second, CancelGrace: time.Millisecond, BackoffBase: time.Millisecond, BackoffMax: 2 * time.Millisecond, StopWait: time.Second}
+	p = newProxy(t, proxy.Options{SessionExpiry: time.Second, CancelGrace: time.Millisecond, ServerRequestTimeout: time.Second, BackoffBase: time.Millisecond, BackoffMax: 2 * time.Millisecond, StopWait: time.Second})
+	want = proxy.Timing{SessionExpiry: time.Second, CancelGrace: time.Millisecond, ServerRequestTimeout: time.Second, BackoffBase: time.Millisecond, BackoffMax: 2 * time.Millisecond, StopWait: time.Second}
 	if got := p.Timing(); got != want {
 		t.Errorf("Timing() = %+v, want %+v", got, want)
 	}

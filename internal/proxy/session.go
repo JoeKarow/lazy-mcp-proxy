@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -36,6 +37,10 @@ type session struct {
 	version   string // the Backend's protocol version, which the client is told
 	ctx       context.Context
 	cancel    context.CancelFunc
+
+	srvID atomic.Int64 // ids of the Backend's requests to this Session
+	// Client capabilities a Backend request may need, from its initialize.
+	roots, elicitation atomic.Bool
 
 	mu     sync.Mutex
 	active int // HTTP requests in progress, GET streams included
@@ -240,8 +245,8 @@ func (s *session) expire() {
 	}
 }
 
-// close ends the Session. Work it still has In flight is dropped here;
-// cancelling it at the Backend belongs to the cancellation slice.
+// close ends the Session. What it still has In flight is cancelled the way a
+// client cancel is, and its subscriptions go (multiplex.go).
 func (s *session) close() {
 	s.mu.Lock()
 	if s.closed {
@@ -258,7 +263,47 @@ func (s *session) close() {
 	s.route.mu.Lock()
 	delete(s.route.sessions, s.id)
 	s.route.mu.Unlock()
+	s.route.sessionEnded(s)
 	s.route.log.Info("session closed", "session", s.id)
+}
+
+// nextServerID is the id for the Backend's next request to this Session.
+func (s *session) nextServerID() jsonrpc.ID {
+	id, _ := jsonrpc.MakeID(float64(s.srvID.Add(1)))
+	return id
+}
+
+// can reports whether the client advertised a capability in its initialize.
+func (s *session) can(capability string) bool {
+	switch capability {
+	case "roots":
+		return s.roots.Load()
+	case "elicitation":
+		return s.elicitation.Load()
+	}
+	return false
+}
+
+// notify sends a notification to the client over its GET stream. A Session
+// without one (or already ended) misses it.
+func (s *session) notify(method string, params json.RawMessage) {
+	if err := s.conn.Write(s.ctx, &jsonrpc.Request{Method: method, Params: params}); err != nil {
+		s.route.log.Debug("notification not delivered", "session", s.id, "method", method, "err", err)
+	}
+}
+
+// recordCapabilities notes which Backend requests the client can answer.
+func (s *session) recordCapabilities(initParams json.RawMessage) {
+	var p struct {
+		Capabilities map[string]json.RawMessage `json:"capabilities"`
+	}
+	if json.Unmarshal(initParams, &p) != nil {
+		return
+	}
+	_, roots := p.Capabilities["roots"]
+	_, elicitation := p.Capabilities["elicitation"]
+	s.roots.Store(roots)
+	s.elicitation.Store(elicitation)
 }
 
 // readLoop dispatches what the client sends on this Session.
@@ -269,22 +314,30 @@ func (s *session) readLoop() {
 		if err != nil {
 			return
 		}
+		if resp, ok := msg.(*jsonrpc.Response); ok { // an answer to a Backend request
+			s.route.clientResponse(s, resp)
+			continue
+		}
 		req, ok := msg.(*jsonrpc.Request)
 		if !ok {
-			continue // client answers to server requests: a later slice
+			continue
 		}
 		switch {
 		case !req.IsCall():
-			// Notifications (initialized, cancelled, roots/list_changed) are
-			// not forwarded yet; they belong to later slices.
+			s.route.clientNotification(s, req)
 		case req.Method == methodInitialize:
 			// The entry was settled when the Session was minted; answer it
 			// as it stands, with no wait and no Backend.
+			s.recordCapabilities(req.Params)
 			s.reply(&jsonrpc.Response{ID: req.ID, Result: s.route.cache.snapshot().Initialize})
 		case req.Method == "ping":
 			s.reply(&jsonrpc.Response{ID: req.ID, Result: json.RawMessage(`{}`)})
 		case isCachedList(req.Method) && !hasCursor(req.Params):
 			go s.route.answerList(s, req)
+		case req.Method == methodSubscribe:
+			go s.route.subscribe(s, req)
+		case req.Method == methodUnsubscribe:
+			go s.route.unsubscribe(s, req)
 		default:
 			go s.route.forward(s, req)
 		}

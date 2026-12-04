@@ -1,3 +1,5 @@
+//lint:file-ignore SA1019 roots and logging stay supported until the 2026-07-28 window ends; ADR 0003 routes them
+
 package proxy_test
 
 // The fake Server: the test binary re-execs itself as a go-sdk mcp.Server on
@@ -14,20 +16,32 @@ package proxy_test
 //	--page-size N      page the lists N items at a time (nextCursor)
 //	--prompts          register a prompt, so prompts are advertised
 //	--fail-start-after N  exit 1 when the pid log already holds N starts
+//	--subscribe        advertise resources/subscribe (and an empty resources list)
 //	--pidlog PATH      append "start <pid> <pgid>" (and "child <pid>")
+//
+// With --pidlog the fake also records what it received, one line each:
+// "setlevel <pid> <level>", "subscribe <pid> <uri>", "unsubscribe <pid> <uri>"
+// "cancelled <pid>" for a cancelled sleep and "roots_changed <pid>".
 //
 // Tools:
 //
 //	echo{text}      returns text
 //	count           returns 1, 2, 3 ... per process
-//	sleep{ms}       sleeps, then returns
+//	sleep{ms}       sleeps, then returns (a cancel ends it early)
+//	sleep_deaf{ms}  sleeps the whole time and ignores a cancel
+//	progress{n,tag,ms}  n progress notifications with the call's token, message tag
+//	log{text}       a logging/message notification at info level
+//	notify_updated{uri}  resources/updated for a URI
 //	crash           exits the process at once
 //	add_tool{name}  adds a tool (the SDK emits tools/list_changed)
-//	ask_roots       roots/list to the client; returns the root URIs
-//	ask_elicit      elicitation/create to the client; returns the action
+//	ask_roots       roots/list to the client; returns the root URIs, or
+//	                "error <code> <message>" when the client side failed it
+//	ask_elicit{ms}  elicitation/create to the client (cancelled after ms when
+//	                ms > 0); returns the action, or "error <code> <message>"
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -38,10 +52,14 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 const fakeEnv = "LAZY_MCP_FAKE_SERVER"
+
+// fakeTools is how many tools the fake always registers (the list above).
+const fakeTools = 11
 
 type echoArgs struct {
 	Text string `json:"text"`
@@ -53,6 +71,50 @@ type addToolArgs struct {
 	Name string `json:"name"`
 }
 type none struct{}
+type progressArgs struct {
+	N   int    `json:"n"`
+	Tag string `json:"tag"`
+	MS  int    `json:"ms"`
+}
+type elicitArgs struct {
+	MS int `json:"ms,omitempty"` // cancel the request after ms; 0 waits
+}
+type logArgs struct {
+	Text string `json:"text"`
+}
+type uriArgs struct {
+	URI string `json:"uri"`
+}
+
+// recordPath is the pid log, which also holds what the fake received.
+var recordPath string
+
+// record appends one received-event line to the pid log.
+func record(kind string, rest ...any) {
+	if recordPath == "" {
+		return
+	}
+	line := fmt.Sprintf("%s %d", kind, os.Getpid())
+	for _, r := range rest {
+		line += fmt.Sprintf(" %v", r)
+	}
+	f, err := os.OpenFile(recordPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	_, _ = f.WriteString(line + "\n")
+	_ = f.Close()
+}
+
+// clientFailure renders a failed request to the client as tool text, so a
+// test can assert the JSON-RPC code the Backend was answered with.
+func clientFailure(err error) *mcp.CallToolResult {
+	var je *jsonrpc.Error
+	if errors.As(err, &je) {
+		return text(fmt.Sprintf("error %d %s", je.Code, je.Message))
+	}
+	return text("error 0 " + err.Error())
+}
 
 func text(s string) *mcp.CallToolResult {
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: s}}}
@@ -69,7 +131,9 @@ func runFake(args []string) {
 	prompts := fs.Bool("prompts", false, "")
 	failAfter := fs.Int("fail-start-after", -1, "")
 	pidlog := fs.String("pidlog", "", "")
+	subscribe := fs.Bool("subscribe", false, "")
 	_ = fs.Parse(args)
+	recordPath = *pidlog
 
 	fmt.Fprintln(os.Stderr, "fake: booting")
 	if *ignoreTerm {
@@ -107,7 +171,30 @@ func runFake(args []string) {
 		_ = f.Close()
 	}
 
-	srv := mcp.NewServer(&mcp.Implementation{Name: "fake", Version: "0.0.1"}, &mcp.ServerOptions{PageSize: *pageSize})
+	sopts := &mcp.ServerOptions{PageSize: *pageSize}
+	sopts.RootsListChangedHandler = func(context.Context, *mcp.RootsListChangedRequest) {
+		record("roots_changed")
+	}
+	if *subscribe {
+		sopts.HasResources = true
+		sopts.SubscribeHandler = func(_ context.Context, r *mcp.SubscribeRequest) error {
+			record("subscribe", r.Params.URI)
+			return nil
+		}
+		sopts.UnsubscribeHandler = func(_ context.Context, r *mcp.UnsubscribeRequest) error {
+			record("unsubscribe", r.Params.URI)
+			return nil
+		}
+	}
+	srv := mcp.NewServer(&mcp.Implementation{Name: "fake", Version: "0.0.1"}, sopts)
+	srv.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			if p, ok := req.GetParams().(*mcp.SetLoggingLevelParams); ok && method == "logging/setLevel" {
+				record("setlevel", p.Level)
+			}
+			return next(ctx, method, req)
+		}
+	})
 	if *prompts {
 		srv.AddPrompt(&mcp.Prompt{Name: "greet", Description: "say hi"},
 			func(context.Context, *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
@@ -128,8 +215,43 @@ func runFake(args []string) {
 			select {
 			case <-time.After(time.Duration(in.MS) * time.Millisecond):
 			case <-ctx.Done():
+				record("cancelled")
 			}
 			return text("slept"), none{}, nil
+		})
+	mcp.AddTool(srv, &mcp.Tool{Name: "sleep_deaf", Description: "sleep ms, ignoring a cancel"},
+		func(_ context.Context, _ *mcp.CallToolRequest, in sleepArgs) (*mcp.CallToolResult, none, error) {
+			time.Sleep(time.Duration(in.MS) * time.Millisecond)
+			return text("slept"), none{}, nil
+		})
+	mcp.AddTool(srv, &mcp.Tool{Name: "progress", Description: "progress notifications"},
+		func(ctx context.Context, req *mcp.CallToolRequest, in progressArgs) (*mcp.CallToolResult, none, error) {
+			tok := req.Params.GetProgressToken()
+			for i := 1; i <= in.N; i++ {
+				err := req.Session.NotifyProgress(ctx, &mcp.ProgressNotificationParams{
+					ProgressToken: tok, Progress: float64(i), Total: float64(in.N), Message: in.Tag,
+				})
+				if err != nil {
+					return nil, none{}, err
+				}
+				time.Sleep(time.Duration(in.MS) * time.Millisecond)
+			}
+			return text(fmt.Sprint(tok)), none{}, nil
+		})
+	mcp.AddTool(srv, &mcp.Tool{Name: "log", Description: "logging/message at info"},
+		func(ctx context.Context, req *mcp.CallToolRequest, in logArgs) (*mcp.CallToolResult, none, error) {
+			err := req.Session.Log(ctx, &mcp.LoggingMessageParams{Level: "info", Logger: "fake", Data: in.Text})
+			if err != nil {
+				return nil, none{}, err
+			}
+			return text("logged"), none{}, nil
+		})
+	mcp.AddTool(srv, &mcp.Tool{Name: "notify_updated", Description: "resources/updated"},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in uriArgs) (*mcp.CallToolResult, none, error) {
+			if err := srv.ResourceUpdated(ctx, &mcp.ResourceUpdatedNotificationParams{URI: in.URI}); err != nil {
+				return nil, none{}, err
+			}
+			return text("notified"), none{}, nil
 		})
 	mcp.AddTool(srv, &mcp.Tool{Name: "crash", Description: "exit the process"},
 		func(context.Context, *mcp.CallToolRequest, none) (*mcp.CallToolResult, none, error) {
@@ -146,9 +268,9 @@ func runFake(args []string) {
 		})
 	mcp.AddTool(srv, &mcp.Tool{Name: "ask_roots", Description: "roots/list to the client"},
 		func(ctx context.Context, req *mcp.CallToolRequest, _ none) (*mcp.CallToolResult, none, error) {
-			res, err := req.Session.ListRoots(ctx, nil) //lint:ignore SA1019 roots stay supported until the 2026-07-28 window ends; ADR 0003 routes them
+			res, err := req.Session.ListRoots(ctx, nil)
 			if err != nil {
-				return nil, none{}, err
+				return clientFailure(err), none{}, nil
 			}
 			var uris []string
 			for _, r := range res.Roots {
@@ -157,10 +279,15 @@ func runFake(args []string) {
 			return text(strings.Join(uris, ",")), none{}, nil
 		})
 	mcp.AddTool(srv, &mcp.Tool{Name: "ask_elicit", Description: "elicit from the client"},
-		func(ctx context.Context, req *mcp.CallToolRequest, _ none) (*mcp.CallToolResult, none, error) {
+		func(ctx context.Context, req *mcp.CallToolRequest, in elicitArgs) (*mcp.CallToolResult, none, error) {
+			if in.MS > 0 { // give up on the client after ms, which cancels the request
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, time.Duration(in.MS)*time.Millisecond)
+				defer cancel()
+			}
 			res, err := req.Session.Elicit(ctx, &mcp.ElicitParams{Message: "ok?"})
 			if err != nil {
-				return nil, none{}, err
+				return clientFailure(err), none{}, nil
 			}
 			return text(res.Action), none{}, nil
 		})

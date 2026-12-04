@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"log/slog"
@@ -36,6 +37,9 @@ type cacheBackend interface {
 	// Start, ADR 0004, 0006) and takes a hold on it. A Start has called
 	// Started by the time Acquire returns.
 	Acquire(ctx context.Context) (release func(), err error)
+	// Hold takes a hold on the Backend as it stands, starting nothing: a Reap
+	// that has not begun waits for its release.
+	Hold() (release func())
 	// Request sends a request to the running Backend and waits for its answer.
 	Request(ctx context.Context, method string, params json.RawMessage) (*jsonrpc.Response, error)
 }
@@ -296,13 +300,15 @@ func (k *cacheKeeper) refresh(ctx context.Context, initResult json.RawMessage) {
 		}
 		next.Lists[l.method] = list
 	}
-	k.commit(prev, next)
+	k.commit(prev, next, "")
 }
 
 // commit makes next the Server's entry, in memory and on disk, and then tells
 // every Session about each list that really changed from prev, if the
-// Server's capabilities declare listChanged for it. The caller holds writeMu.
-func (k *cacheKeeper) commit(prev, next *cache.Entry) {
+// Server's capabilities declare listChanged for it. relisted is the list the
+// Backend said changed, if any: when its values cannot be compared (a
+// paginated list), the Backend's word is passed on. The caller holds writeMu.
+func (k *cacheKeeper) commit(prev, next *cache.Entry, relisted string) {
 	k.mu.Lock()
 	k.entry = next
 	k.mu.Unlock()
@@ -317,7 +323,9 @@ func (k *cacheKeeper) commit(prev, next *cache.Entry) {
 	caps := parseCapabilities(next.Initialize)
 	for _, l := range cachedLists {
 		notification, ok := listChangedNotification(l.method)
-		if ok && listsDiffer(prev.Lists[l.method], next.Lists[l.method]) && caps.listChanged(l.capability) {
+		p, n := prev.Lists[l.method], next.Lists[l.method]
+		changed := listsDiffer(p, n) || (l.method == relisted && !listsComparable(p, n))
+		if ok && changed && caps.listChanged(l.capability) {
 			k.announce(notification)
 		}
 	}
@@ -348,17 +356,22 @@ func listMethodOf(notification string) (string, bool) {
 // complete first page (a paginated list is never compared) and their
 // canonical JSON differs. A list with no previous value is not a change.
 func listsDiffer(prev, next cache.List) bool {
-	if prev.Uncacheable || next.Uncacheable || prev.Result == nil || next.Result == nil {
-		return false
-	}
-	return canonicalJSON(prev.Result) != canonicalJSON(next.Result)
+	return listsComparable(prev, next) && canonicalJSON(prev.Result) != canonicalJSON(next.Result)
+}
+
+// listsComparable reports whether both lists hold a complete first page.
+func listsComparable(prev, next cache.List) bool {
+	return !prev.Uncacheable && !next.Uncacheable && prev.Result != nil && next.Result != nil
 }
 
 // canonicalJSON re-encodes raw with object keys sorted and no insignificant
-// whitespace, so equal documents compare equal.
+// whitespace, so equal documents compare equal. Numbers keep their literal
+// text, so integers above 2^53 that differ still compare unequal.
 func canonicalJSON(raw json.RawMessage) string {
 	var v any
-	if json.Unmarshal(raw, &v) != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if dec.Decode(&v) != nil || dec.More() {
 		return string(raw)
 	}
 	out, err := json.Marshal(v)
@@ -370,7 +383,9 @@ func canonicalJSON(raw json.RawMessage) string {
 
 // ListChanged handles a Backend's own list_changed for the list method: the
 // proxy refetches that list itself. A burst coalesces: while one refetch runs,
-// further notifications only mark it to run once more.
+// further notifications only mark it to run once more. It is called on the
+// Backend's read loop, so the hold it takes on a running Backend keeps the
+// idle reaper off until the refetch is done.
 func (k *cacheKeeper) ListChanged(method string) {
 	k.mu.Lock()
 	if k.relisting[method] {
@@ -385,8 +400,10 @@ func (k *cacheKeeper) ListChanged(method string) {
 	k.relisting[method] = true
 	k.wg.Add(1)
 	k.mu.Unlock()
+	release := k.be.Hold()
 	go func() {
 		defer k.wg.Done()
+		defer release()
 		for {
 			k.relist(method)
 			k.mu.Lock()
@@ -416,7 +433,7 @@ func (k *cacheKeeper) relist(method string) {
 	}
 	next := prev.Clone()
 	next.Lists[method] = list
-	k.commit(prev, next)
+	k.commit(prev, next, method)
 }
 
 func capabilityOf(method string) string {

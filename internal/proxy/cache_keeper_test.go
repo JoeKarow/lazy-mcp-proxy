@@ -84,6 +84,9 @@ type keeperBackend struct {
 	// failOnDoneCtx fails a Request sent on an already finished ctx, as a real
 	// Backend would; off, the fake answers it (tests that Close at once need that).
 	failOnDoneCtx bool
+	// failStopped fails a Request while the fake is not running, as the real
+	// Backend's Send does.
+	failStopped bool
 }
 
 func newKeeperBackend(init string) *keeperBackend {
@@ -147,6 +150,10 @@ func (b *keeperBackend) Request(ctx context.Context, method string, _ json.RawMe
 		return nil, err
 	}
 	b.mu.Lock()
+	if b.failStopped && !b.running {
+		b.mu.Unlock()
+		return nil, errors.New("not running")
+	}
 	b.requests[method]++
 	blocked := b.block[method]
 	result, err, rpcErr := b.lists[method], b.listErr[method], b.rpcErr[method]
@@ -180,6 +187,20 @@ func (b *keeperBackend) Request(ctx context.Context, method string, _ json.RawMe
 		return &jsonrpc.Response{Error: rpcErr}, nil
 	}
 	return &jsonrpc.Response{Result: json.RawMessage(result)}, nil
+}
+
+func (b *keeperBackend) Hold() func() { return b.take() }
+
+// idleReap stops the fake Backend the way the idle reaper does: only with no
+// hold out. It reports whether it did.
+func (b *keeperBackend) idleReap() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.holds > 0 {
+		return false
+	}
+	b.running = false
+	return true
 }
 
 // reap stops the fake Backend: the next Acquire Starts it again.
@@ -602,6 +623,18 @@ func TestKeeperAnnouncesOnlyARealChangeOfADeclaredList(t *testing.T) {
 	}
 }
 
+// Integers above 2^53 that differ are a change, though a float64 would round
+// them alike.
+func TestKeeperAnnouncesAChangeOfALargeInteger(t *testing.T) {
+	t.Parallel()
+	e := newKeeperEnv(t, initAll, nil)
+	e.be.set(func() { e.be.lists[toolsList] = `{"tools":[{"name":"a","n":9007199254740992}]}` })
+	changeThenRefresh(e, func(b *keeperBackend) { b.lists[toolsList] = `{"tools":[{"name":"a","n":9007199254740993}]}` })
+	if got := e.announces(); !slices.Equal(got, []string{toolsChanged}) {
+		t.Errorf("announced %v, want one tools/list_changed", got)
+	}
+}
+
 func TestKeeperListChangedRelistsAndAnnouncesARealChange(t *testing.T) {
 	t.Parallel()
 	e := newKeeperEnv(t, initAll, nil)
@@ -612,6 +645,64 @@ func TestKeeperListChangedRelistsAndAnnouncesARealChange(t *testing.T) {
 	e.wantAnswer(toolsList, `{"tools":[{"name":"b"}]}`)
 	if got := e.announces(); !slices.Equal(got, []string{toolsChanged}) {
 		t.Errorf("announced %v, want one tools/list_changed", got)
+	}
+}
+
+// A paginated list cannot be compared, so the Backend's own list_changed for
+// it is passed on rather than suppressed. A Refresh at Start still announces
+// nothing for it: no Backend said it changed.
+func TestKeeperListChangedOfAPaginatedListIsAnnounced(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct{ name, before, after string }{
+		{"stays paginated", `{"tools":[],"nextCursor":"c"}`, `{"tools":[],"nextCursor":"d"}`},
+		{"becomes paginated", `{"tools":[]}`, `{"tools":[],"nextCursor":"c"}`},
+		{"stops being paginated", `{"tools":[],"nextCursor":"c"}`, `{"tools":[]}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			e := newKeeperEnv(t, initAll, nil)
+			e.be.set(func() { e.be.lists[toolsList] = tt.before })
+			e.fill()
+			e.be.set(func() { e.be.lists[toolsList] = tt.after })
+			e.k.ListChanged(toolsList)
+			e.k.Close() // waits for the relist
+			if got := e.announces(); !slices.Equal(got, []string{toolsChanged}) {
+				t.Errorf("announced %v, want one tools/list_changed", got)
+			}
+		})
+	}
+	t.Run("not on a Refresh", func(t *testing.T) {
+		t.Parallel()
+		e := newKeeperEnv(t, initAll, nil)
+		e.be.set(func() { e.be.lists[toolsList] = `{"tools":[],"nextCursor":"c"}` })
+		changeThenRefresh(e, func(b *keeperBackend) { b.lists[toolsList] = `{"tools":[],"nextCursor":"d"}` })
+		e.k.Close()
+		if got := e.announces(); len(got) != 0 {
+			t.Errorf("a Refresh announced %v for a paginated list", got)
+		}
+	})
+}
+
+// The Backend's list_changed holds it from the moment it arrives, so the idle
+// reaper cannot stop it before the relist is sent and strand the change.
+func TestKeeperListChangedHoldsTheBackendAgainstAReap(t *testing.T) {
+	t.Parallel()
+	e := newKeeperEnv(t, initAll, nil)
+	e.fill()
+	e.be.set(func() {
+		e.be.failStopped = true
+		e.be.lists[toolsList] = `{"tools":[{"name":"b"}]}`
+	})
+	e.k.ListChanged(toolsList)
+	if e.be.idleReap() {
+		t.Fatal("the idle reaper stopped the Backend while a relist was due")
+	}
+	e.k.Close()
+	if got := e.announces(); !slices.Equal(got, []string{toolsChanged}) {
+		t.Errorf("announced %v, want one tools/list_changed", got)
+	}
+	if n := e.be.heldNow(); n != 0 {
+		t.Errorf("%d holds left after the relist", n)
 	}
 }
 

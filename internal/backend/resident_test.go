@@ -13,15 +13,29 @@ func TestResidentStartsAtOnceAndIsNeverReaped(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		env := &fakeEnv{}
 		b := newTestBackend(t, env, withBackoff(time.Second, time.Minute), asResident)
-		b.RunResident()
+		b.Run()
 		synctest.Wait()
 		if b.State() != StateRunning || env.launches.Load() != 1 {
-			t.Fatalf("after RunResident: state %v, launches %d; want running, 1", b.State(), env.launches.Load())
+			t.Fatalf("after Run: state %v, launches %d; want running, 1", b.State(), env.launches.Load())
 		}
 		time.Sleep(100 * testIdle)
 		synctest.Wait()
 		if b.State() != StateRunning || env.stops.Load() != 0 {
 			t.Fatalf("past the idle time: state %v, stops %d; want running, 0", b.State(), env.stops.Load())
+		}
+	})
+}
+
+// Run does nothing for a lazy Server: its Backend waits for a request.
+func TestRunLeavesALazyBackendStopped(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		env := &fakeEnv{}
+		b := newTestBackend(t, env)
+		b.Run()
+		synctest.Wait()
+		if b.State() != StateStopped || env.launches.Load() != 0 {
+			t.Fatalf("after Run: state %v, launches %d; want stopped, 0", b.State(), env.launches.Load())
 		}
 	})
 }
@@ -32,7 +46,7 @@ func TestResidentRestartsAfterCrashOnTheGate(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		env := &fakeEnv{}
 		b := newTestBackend(t, env, withBackoff(5*time.Second, time.Minute), asResident)
-		b.RunResident()
+		b.Run()
 		synctest.Wait()
 		env.last.Load().end() // crash
 		synctest.Wait()
@@ -59,7 +73,7 @@ func TestResidentRetriesFailedStartOnGrowingGate(t *testing.T) {
 		env := &fakeEnv{}
 		env.failLaunch.Store(true)
 		b := newTestBackend(t, env, withBackoff(time.Second, 4*time.Second), asResident)
-		b.RunResident()
+		b.Run()
 		synctest.Wait()
 		for i, gate := range []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 4 * time.Second} {
 			want := int32(i + 1)
@@ -90,7 +104,7 @@ func TestResidentLoopEndsWithStop(t *testing.T) {
 		env := &fakeEnv{}
 		env.failLaunch.Store(true)
 		b := newTestBackend(t, env, withBackoff(time.Second, time.Minute), asResident)
-		b.RunResident()
+		b.Run()
 		synctest.Wait()
 		b.Stop() // waits for the loop; synctest fails the test if it leaks
 		n := env.launches.Load()
@@ -109,7 +123,7 @@ func TestResidentCrashLoopBacksOff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		env := &fakeEnv{}
 		b := newTestBackend(t, env, withBackoff(time.Second, 8*time.Second), asResident)
-		b.RunResident()
+		b.Run()
 		synctest.Wait()
 		for i, gate := range []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 8 * time.Second} {
 			env.last.Load().end() // crash right after a clean Start

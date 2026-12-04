@@ -115,9 +115,7 @@ func New(opts Options) (*Proxy, error) {
 	// Residents start in the background, so proxy startup and HTTP readiness never wait
 	// on them (ADR 0004); Close ends the loop.
 	for _, rt := range p.routes {
-		if rt.srv.Resident() {
-			rt.backend.RunResident()
-		}
+		rt.backend.Run()
 	}
 	return p, nil
 }

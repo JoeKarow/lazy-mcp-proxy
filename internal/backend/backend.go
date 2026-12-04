@@ -175,7 +175,7 @@ type Backend struct {
 	stopped    chan struct{}
 	closed     bool
 
-	// Resident loop (RunResident): crashed signals a crash to it, quit is
+	// Resident loop (Run): crashed signals a crash to it, quit is
 	// closed by Stop, residentDone closes when the loop has returned.
 	crashed      chan struct{}
 	quit         chan struct{}
@@ -520,11 +520,15 @@ func (b *Backend) finishStop(p process, graceful bool) {
 	b.mu.Unlock()
 }
 
-// RunResident starts the loop that keeps a Resident Backend up without a
-// request (ADR 0004): it Starts now, and after a crash or failed Start waits
-// for the backoff gate to close and Starts again. It returns at once and the
-// loop ends when Stop is called, which waits for it. Call it once, after New.
-func (b *Backend) RunResident() {
+// Run puts the Backend to work. A lazy Server's Backend waits for a request,
+// so Run does nothing for it. A Resident Server's Backend Starts now, and after
+// a crash or failed Start waits for the backoff gate to close and Starts again
+// (ADR 0004). Run returns at once; the loop ends when Stop is called, which
+// waits for it. Calling it again does nothing.
+func (b *Backend) Run() {
+	if !b.opts.Server.Resident() {
+		return
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.closed || b.residentDone != nil {

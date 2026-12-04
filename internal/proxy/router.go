@@ -117,14 +117,18 @@ func newServerRoute(p *Proxy, srv *config.Server) *serverRoute {
 		OnStart:   rt.backendStarted,
 		OnExit:    rt.backendExited,
 		StopWait:  p.timing.StopWait,
+
+		BackoffBase: p.timing.BackoffBase,
+		BackoffMax:  p.timing.BackoffMax,
 	})
 	return rt
 }
 
 // acquire is the one place the router obtains a Backend for a request,
 // starting it if need be. The hold it returns keeps the item In flight (ADR
-// 0006): the caller releases it when the Backend has answered. Start sharing
-// extends it in a later slice.
+// 0006): the caller releases it when the Backend has answered. Concurrent
+// callers share one Start and a failed Start's backoff gate (ADR 0004), both
+// inside the Backend.
 func (rt *serverRoute) acquire(ctx context.Context) (release func(), err error) {
 	return rt.backend.Acquire(ctx)
 }

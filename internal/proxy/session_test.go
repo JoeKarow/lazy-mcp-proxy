@@ -1,6 +1,7 @@
 package proxy_test
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
@@ -237,13 +238,116 @@ func TestCrashErrorsInFlightAndNextCallRestarts(t *testing.T) {
 	h := startProxy(t, map[string]fakeSpec{"echo": {}})
 	id := h.rawInitialize("echo")
 	crash := `{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"crash","arguments":{}}}`
-	if r := h.raw(http.MethodPost, "echo", sid(id), crash); r.RPCError() != -32603 {
-		t.Fatalf("crash call: code %d (%q), want -32603", r.RPCError(), r.Body)
+	other := h.rawInitialize("echo")
+	sleeping := make(chan rawResponse, 1)
+	go func() {
+		sleeping <- h.raw(http.MethodPost, "echo", sid(other),
+			`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sleep","arguments":{"ms":20000}}}`)
+	}()
+	h.waitRecords("echo", "running", 1)
+	r := h.raw(http.MethodPost, "echo", sid(id), crash)
+	if r.RPCError() != -32603 || !strings.Contains(r.Body, `server \"echo\"`) || !strings.Contains(r.Body, "backend exited") {
+		t.Fatalf("crash call: code %d (%q), want -32603 naming the server", r.RPCError(), r.Body)
+	}
+	select {
+	case r := <-sleeping:
+		if r.RPCError() != -32603 || !strings.Contains(r.Body, `server \"echo\"`) {
+			t.Fatalf("the other Session's In flight call: code %d (%q), want -32603 naming the server", r.RPCError(), r.Body)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("an In flight call was not answered when the Backend crashed")
+	}
+	// A lazy Backend never restarts while idle.
+	time.Sleep(300 * time.Millisecond)
+	if n := len(h.Starts("echo")); n != 1 {
+		t.Fatalf("pid log shows %d Starts after the crash with nothing asking, want 1", n)
 	}
 	if r := h.raw(http.MethodPost, "echo", sid(id), callCountBody); !strings.Contains(r.Body, `"1"`) {
 		t.Errorf("after a crash the next call should hit a fresh Backend: %q", r.Body)
 	}
 	if n := len(h.Starts("echo")); n != 2 {
 		t.Errorf("pid log shows %d Starts, want 2", n)
+	}
+}
+
+// A crash cancels the Backend's pending request to a Session toward that
+// Session, and the call that was waiting gets -32603.
+func TestCrashCancelsPendingServerRequestToSession(t *testing.T) {
+	t.Parallel()
+	h := startProxy(t, map[string]fakeSpec{"s": {}})
+	gate := newElicitGate()
+	cs := h.ConnectWith("s", gate.client(), false)
+	h.waitStreams(1)
+	asking := callAsync(context.Background(), cs, toolCall("ask_elicit", nil))
+	waitClosed(t, gate.entered, "the elicitation to reach the client")
+	crashed := callAsync(context.Background(), cs, toolCall("crash", nil))
+	for _, ch := range []<-chan callOutcome{asking, crashed} {
+		var je *jsonrpc.Error
+		if o := waitOutcome(t, ch); !errors.As(o.err, &je) || je.Code != -32603 || !strings.Contains(je.Message, `"s"`) {
+			t.Errorf("In flight call = %+v, want -32603 naming the server", o)
+		}
+	}
+	waitClosed(t, gate.cancelled, "the client's elicitation to be cancelled")
+}
+
+// Done-when: N parallel first calls against a stopped, slow-starting Backend
+// share one Start.
+func TestConcurrentFirstCallsShareOneStart(t *testing.T) {
+	t.Parallel()
+	h := startProxy(t, map[string]fakeSpec{"slow": {Args: []string{"--start-delay", "400ms"}, Idle: reapIdle}})
+	const n = 6
+	ids := make([]string, n)
+	for i := range ids {
+		ids[i] = h.rawInitialize("slow")
+	}
+	h.waitLog("backend reaped")
+	if got := len(h.Starts("slow")); got != 1 {
+		t.Fatalf("pid log shows %d Starts before the calls, want 1", got)
+	}
+	results := make(chan rawResponse, n)
+	for _, id := range ids {
+		go func() { results <- h.raw(http.MethodPost, "slow", sid(id), callCountBody) }()
+	}
+	for range n {
+		if r := <-results; r.Message["result"] == nil {
+			t.Errorf("parallel first call failed: %q", r.Body)
+		}
+	}
+	if got := len(h.Starts("slow")); got != 2 {
+		t.Errorf("pid log shows %d Starts after %d parallel calls, want 2 (one shared)", got, n)
+	}
+}
+
+func bootCount(h *harness) int {
+	return strings.Count(h.Logs.String(), "fake: failing start on request")
+}
+
+// A failing Server opens the gate: requests inside the window get -32010 with
+// the last reason and spawn nothing; once it closes one retry happens.
+func TestFailStartOpensBackoffGate(t *testing.T) {
+	t.Parallel()
+	h := startProxy(t, map[string]fakeSpec{"bad": {Args: []string{"--fail-start"}}}, func(o *proxy.Options) {
+		o.BackoffBase = 600 * time.Millisecond
+		o.BackoffMax = 5 * time.Second
+	})
+	if r := h.raw(http.MethodPost, "bad", nil, initializeBody); r.RPCError() != backend.CodeStartFailed {
+		t.Fatalf("first request: code %d (%q), want -32010", r.RPCError(), r.Body)
+	}
+	h.waitLog("fake: failing start on request")
+	for range 3 {
+		r := h.raw(http.MethodPost, "bad", nil, initializeBody)
+		if r.RPCError() != backend.CodeStartFailed || !strings.Contains(r.Body, `server \"bad\"`) || !strings.Contains(r.Body, "backing off") {
+			t.Fatalf("request inside the window: code %d (%q), want -32010 naming the server and the gate", r.RPCError(), r.Body)
+		}
+	}
+	if n := bootCount(h); n != 1 {
+		t.Fatalf("%d processes launched inside the window, want 1", n)
+	}
+	eventually(t, "the retry after the window", func() bool {
+		h.raw(http.MethodPost, "bad", nil, initializeBody)
+		return bootCount(h) >= 2
+	})
+	if n := bootCount(h); n != 2 {
+		t.Errorf("%d launches, want exactly one retry (the window doubled)", n)
 	}
 }

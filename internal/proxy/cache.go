@@ -237,19 +237,17 @@ func (k *cacheKeeper) refreshWait(ctx context.Context, stale func(*cache.Entry) 
 }
 
 // startRefreshLocked registers a Refresh with initResult and runs it in the
-// background under the keeper's context, bounded by the start timeout, then
-// releases hold. k.mu is held and the keeper is open.
+// background under the keeper's context (each list request has its own start
+// timeout, see fetchList), then releases hold. k.mu is held and the keeper is open.
 func (k *cacheKeeper) startRefreshLocked(initResult json.RawMessage, hold func()) chan struct{} {
 	ch := make(chan struct{})
 	k.refreshing = ch
 	k.wg.Add(1) // Close waits, so no write lands after shutdown
-	ctx, cancel := context.WithTimeout(k.ctx, k.startTimeout)
 	go func() {
 		defer k.wg.Done()
 		defer hold()
 		defer k.end(ch)
-		defer cancel()
-		k.refresh(ctx, initResult)
+		k.refresh(k.ctx, initResult)
 	}()
 	return ch
 }
@@ -411,9 +409,7 @@ func (k *cacheKeeper) relist(method string) {
 	if prev == nil || !parseCapabilities(prev.Initialize).advertised(capabilityOf(method)) {
 		return // nothing cached yet: the Start's Refresh fills it
 	}
-	ctx, cancel := context.WithTimeout(k.ctx, k.startTimeout)
-	defer cancel()
-	list, err := k.fetchList(ctx, method, k.now())
+	list, err := k.fetchList(k.ctx, method, k.now())
 	if err != nil {
 		k.log.Warn("list refresh failed, keeping the last good value", "method", method, "err", err)
 		return
@@ -432,8 +428,11 @@ func capabilityOf(method string) string {
 	return ""
 }
 
-// fetchList requests the first page of a list from the Backend.
+// fetchList requests the first page of a list from the Backend, giving that
+// one request the start timeout (issue #8), so a slow list starves no other.
 func (k *cacheKeeper) fetchList(ctx context.Context, method string, now time.Time) (cache.List, error) {
+	ctx, cancel := context.WithTimeout(ctx, k.startTimeout)
+	defer cancel()
 	resp, err := k.be.Request(ctx, method, nil)
 	if err != nil {
 		return cache.List{}, err

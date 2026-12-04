@@ -76,6 +76,13 @@ type keeperBackend struct {
 	entered   chan string
 	release   chan struct{}
 	ignoreCtx bool
+
+	// delay answers a method's Requests only after that long, or fails them
+	// with the ctx's error if it ends first.
+	delay map[string]time.Duration
+	// failOnDoneCtx fails a Request sent on an already finished ctx, as a real
+	// Backend would; off, the fake answers it (tests that Close at once need that).
+	failOnDoneCtx bool
 }
 
 func newKeeperBackend(init string) *keeperBackend {
@@ -86,6 +93,7 @@ func newKeeperBackend(init string) *keeperBackend {
 		rpcErr:   map[string]*jsonrpc.Error{},
 		requests: map[string]int{},
 		block:    map[string]bool{},
+		delay:    map[string]time.Duration{},
 		entered:  make(chan string, 16),
 		release:  make(chan struct{}),
 	}
@@ -128,10 +136,26 @@ func (b *keeperBackend) Acquire(ctx context.Context) (func(), error) {
 
 func (b *keeperBackend) Request(ctx context.Context, method string, _ json.RawMessage) (*jsonrpc.Response, error) {
 	b.mu.Lock()
+	doneFails := b.failOnDoneCtx
+	b.mu.Unlock()
+	if err := ctx.Err(); doneFails && err != nil {
+		return nil, err
+	}
+	b.mu.Lock()
 	b.requests[method]++
 	blocked := b.block[method]
 	result, err, rpcErr := b.lists[method], b.listErr[method], b.rpcErr[method]
+	delay := b.delay[method]
 	b.mu.Unlock()
+	if delay > 0 {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	if blocked {
 		b.entered <- method
 		if b.ignoreCtx {
@@ -468,6 +492,60 @@ func TestKeeperFailedListKeepsItsLastGoodValueAndTimestamp(t *testing.T) {
 	}
 	if got := e.k.current().Lists[promptsList].At; !got.Equal(e.clk.now()) {
 		t.Errorf("the good list's timestamp = %v, want %v", got, e.clk.now())
+	}
+}
+
+// A Refresh bounds each list request by the start timeout, not the whole Refresh.
+const keeperListTimeout = 200 * time.Millisecond
+
+func TestKeeperEachListRequestGetsItsOwnTimeout(t *testing.T) {
+	t.Parallel()
+	e := newKeeperEnv(t, initAll, nil)
+	e.k.startTimeout = keeperListTimeout // before any Start
+	e.be.set(func() { e.be.failOnDoneCtx = true })
+	slow := keeperListTimeout*3/5 + time.Millisecond
+	fresh := map[string]string{
+		toolsList:        `{"tools":[{"name":"t"}]}`,
+		promptsList:      `{"prompts":[{"name":"p"}]}`,
+		"resources/list": `{"resources":[{"uri":"r"}]}`,
+		templatesList:    `{"resourceTemplates":[{"uriTemplate":"u"}]}`,
+	}
+	e.be.set(func() {
+		for m, v := range fresh {
+			e.be.lists[m] = v
+			e.be.delay[m] = slow // four lists take more than twice the timeout in all
+		}
+	})
+	e.fill()
+	for m, v := range fresh {
+		if got := string(e.k.current().Lists[m].Result); got != v {
+			t.Errorf("Cache entry %s = %q, want %q", m, got, v)
+		}
+	}
+}
+
+func TestKeeperHungListTimesOutAloneAndKeepsItsLastGoodValue(t *testing.T) {
+	t.Parallel()
+	e := newKeeperEnv(t, initAll, nil)
+	e.fill()
+	filled := e.clk.now()
+	e.be.reap()
+	e.clk.advance(2 * keeperMaxAge)
+	e.k.startTimeout = keeperListTimeout // the first Refresh is over
+	e.be.set(func() {
+		e.be.failOnDoneCtx = true
+		e.be.block[toolsList] = true // never released: only its ctx ends it
+		e.be.lists[promptsList] = `{"prompts":[{"name":"p"}]}`
+	})
+	e.wantAnswer(methodInitialize, initAll)
+
+	e.wantAnswer(toolsList, `{"tools":[{"name":"a"}]}`)
+	if got := e.k.current().Lists[toolsList].At; !got.Equal(filled) {
+		t.Errorf("the hung list's timestamp moved to %v, want %v", got, filled)
+	}
+	e.wantAnswer(promptsList, `{"prompts":[{"name":"p"}]}`)
+	if got := e.k.current().Lists[promptsList].At; !got.Equal(e.clk.now()) {
+		t.Errorf("the other list's timestamp = %v, want %v", got, e.clk.now())
 	}
 }
 

@@ -214,7 +214,7 @@ func TestStartNobodyHoldsStillGetsTheIdleTimer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		env := &fakeEnv{}
 		b := newTestBackend(t, env)
-		if err := b.Ensure(t.Context()); err != nil {
+		if err := b.ensure(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		time.Sleep(testIdle)
@@ -300,15 +300,15 @@ func TestStopEndsTheProcessAndRefusesNewStarts(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		env := &fakeEnv{}
 		b := newTestBackend(t, env)
-		if err := b.Ensure(t.Context()); err != nil {
+		if err := b.ensure(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		b.Stop()
 		if env.live.Load() != 0 || b.State() != StateStopped {
 			t.Fatalf("live %d, state %v after Stop", env.live.Load(), b.State())
 		}
-		if err := b.Ensure(t.Context()); err != ErrClosed {
-			t.Fatalf("Ensure after Stop = %v, want ErrClosed", err)
+		if err := b.ensure(t.Context()); err != errClosed {
+			t.Fatalf("ensure after Stop = %v, want errClosed", err)
 		}
 	})
 }

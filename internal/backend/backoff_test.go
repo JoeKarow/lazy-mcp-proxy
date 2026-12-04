@@ -64,9 +64,9 @@ func TestWaiterCancelDoesNotCancelSharedStart(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		var first, second error
 		var wg sync.WaitGroup
-		wg.Go(func() { first = b.Ensure(ctx) })
+		wg.Go(func() { first = b.ensure(ctx) })
 		synctest.Wait()
-		wg.Go(func() { second = b.Ensure(context.Background()) })
+		wg.Go(func() { second = b.ensure(context.Background()) })
 		synctest.Wait()
 		cancel()
 		wg.Wait()
@@ -89,7 +89,7 @@ func TestSharedStartFailureReachesEveryWaiter(t *testing.T) {
 		errs := make([]error, 4)
 		var wg sync.WaitGroup
 		for i := range errs {
-			wg.Go(func() { errs[i] = b.Ensure(context.Background()) })
+			wg.Go(func() { errs[i] = b.ensure(context.Background()) })
 		}
 		wg.Wait()
 		for _, err := range errs {
@@ -113,7 +113,7 @@ func TestBackoffGateDoublesAndCaps(t *testing.T) {
 		b := newTestBackend(t, env, withBackoff(time.Second, 4*time.Second))
 		ctx := context.Background()
 
-		first := startErr(t, b.Ensure(ctx))
+		first := startErr(t, b.ensure(ctx))
 		if b.State() != StateBackoff {
 			t.Fatalf("State after a failed Start = %v, want backoff", b.State())
 		}
@@ -127,7 +127,7 @@ func TestBackoffGateDoublesAndCaps(t *testing.T) {
 				t.Fatalf("window %d: RetryAt in %v, want %v", i, got, window)
 			}
 			time.Sleep(window - time.Millisecond)
-			err := startErr(t, b.Ensure(ctx))
+			err := startErr(t, b.ensure(ctx))
 			if err.Code != CodeStartFailed || env.launches.Load() != want {
 				t.Fatalf("window %d: inside the window got %v with %d launches", i, err, env.launches.Load())
 			}
@@ -138,7 +138,7 @@ func TestBackoffGateDoublesAndCaps(t *testing.T) {
 			if b.State() != StateStopped {
 				t.Fatalf("window %d: State after the gate closes = %v, want stopped", i, b.State())
 			}
-			startErr(t, b.Ensure(ctx)) // the retry, which fails again
+			startErr(t, b.ensure(ctx)) // the retry, which fails again
 		}
 	})
 }
@@ -151,12 +151,12 @@ func TestSuccessResetsBackoff(t *testing.T) {
 		env.failLaunch.Store(true)
 		b := newTestBackend(t, env, withBackoff(time.Second, time.Minute))
 		ctx := context.Background()
-		startErr(t, b.Ensure(ctx))
+		startErr(t, b.ensure(ctx))
 		time.Sleep(time.Second)
-		startErr(t, b.Ensure(ctx)) // second failure: gate is now 2s
+		startErr(t, b.ensure(ctx)) // second failure: gate is now 2s
 		time.Sleep(2 * time.Second)
 		env.failLaunch.Store(false)
-		if err := b.Ensure(ctx); err != nil {
+		if err := b.ensure(ctx); err != nil {
 			t.Fatalf("retry after the gate: %v", err)
 		}
 		if st := b.Status(); st.State != StateRunning || st.LastError != "" || !st.RetryAt.IsZero() {
@@ -165,7 +165,7 @@ func TestSuccessResetsBackoff(t *testing.T) {
 		env.last.Load().end() // crash
 		synctest.Wait()
 		env.failLaunch.Store(true)
-		startErr(t, b.Ensure(ctx))
+		startErr(t, b.ensure(ctx))
 		if got := time.Until(b.Status().RetryAt); got != time.Second {
 			t.Fatalf("gate after a reset = %v, want 1s", got)
 		}
@@ -181,17 +181,17 @@ func TestCrashAndTimeoutDuringStartOpenTheGate(t *testing.T) {
 		env.dieOnInit.Store(true)
 		b := newTestBackend(t, env, withBackoff(time.Second, time.Minute))
 		ctx := context.Background()
-		if startErr(t, b.Ensure(ctx)).Code != CodeStartFailed || b.State() != StateBackoff {
+		if startErr(t, b.ensure(ctx)).Code != CodeStartFailed || b.State() != StateBackoff {
 			t.Fatalf("crash during Start: state %v", b.State())
 		}
 		time.Sleep(time.Second)
 		env.dieOnInit.Store(false)
 		env.mute.Store(true)
-		if startErr(t, b.Ensure(ctx)).Code != CodeStartTimeout {
+		if startErr(t, b.ensure(ctx)).Code != CodeStartTimeout {
 			t.Fatal("want -32011 for a mute Backend")
 		}
 		// Inside the gate even a timeout is reported as -32010.
-		if err := startErr(t, b.Ensure(ctx)); err.Code != CodeStartFailed {
+		if err := startErr(t, b.ensure(ctx)); err.Code != CodeStartFailed {
 			t.Fatalf("inside the gate: code %d, want -32010", err.Code)
 		}
 		if env.launches.Load() != 2 {
@@ -215,7 +215,7 @@ func TestCrashGoesToStoppedAndDoesNotRestartWhileIdle(t *testing.T) {
 		b.launchFn = env.launch
 		t.Cleanup(b.Stop)
 		ctx := context.Background()
-		if err := b.Ensure(ctx); err != nil {
+		if err := b.ensure(ctx); err != nil {
 			t.Fatal(err)
 		}
 		env.last.Load().end()
@@ -227,7 +227,7 @@ func TestCrashGoesToStoppedAndDoesNotRestartWhileIdle(t *testing.T) {
 		if env.launches.Load() != 1 {
 			t.Fatalf("launches while idle = %d, want 1", env.launches.Load())
 		}
-		if err := b.Ensure(ctx); err != nil || env.launches.Load() != 2 {
+		if err := b.ensure(ctx); err != nil || env.launches.Load() != 2 {
 			t.Fatalf("next request: err %v, launches %d; want nil, 2", err, env.launches.Load())
 		}
 	})
@@ -241,12 +241,12 @@ func TestStopDuringStartLeavesNothingRunning(t *testing.T) {
 		b := newTestBackend(t, env)
 		var err error
 		var wg sync.WaitGroup
-		wg.Go(func() { err = b.Ensure(context.Background()) })
+		wg.Go(func() { err = b.ensure(context.Background()) })
 		synctest.Wait()
 		b.Stop()
 		wg.Wait()
 		if err == nil || env.live.Load() != 0 {
-			t.Fatalf("Ensure = %v, live %d; want an error and no live process", err, env.live.Load())
+			t.Fatalf("ensure = %v, live %d; want an error and no live process", err, env.live.Load())
 		}
 	})
 }
@@ -264,14 +264,14 @@ func TestOnExitRunsBeforeANewStartCanBegin(t *testing.T) {
 		})
 		b.launchFn = env.launch
 		t.Cleanup(b.Stop)
-		if err := b.Ensure(context.Background()); err != nil {
+		if err := b.ensure(context.Background()); err != nil {
 			t.Fatal(err)
 		}
 		env.last.Load().end() // crash; OnExit now blocks
 		synctest.Wait()
 		var err error
 		var wg sync.WaitGroup
-		wg.Go(func() { err = b.Ensure(context.Background()) })
+		wg.Go(func() { err = b.ensure(context.Background()) })
 		synctest.Wait()
 		if n := env.launches.Load(); n != 1 {
 			t.Fatalf("launches while OnExit runs = %d, want 1", n)

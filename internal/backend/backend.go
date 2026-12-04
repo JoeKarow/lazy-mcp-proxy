@@ -44,11 +44,11 @@ const defaultStopWait = 5 * time.Second
 // stderrLineCap bounds one logged stderr line; the rest of a longer line is dropped.
 const stderrLineCap = 64 * 1024
 
-// ErrNotRunning is returned by Send when no Backend process is running.
-var ErrNotRunning = errors.New("backend not running")
+// errNotRunning is returned by Send when no Backend process is running.
+var errNotRunning = errors.New("backend not running")
 
-// ErrClosed is returned once Stop has been called: the proxy is shutting down.
-var ErrClosed = errors.New("backend stopped for shutdown")
+// errClosed is returned once Stop has been called: the proxy is shutting down.
+var errClosed = errors.New("backend stopped for shutdown")
 
 // StartError is a failed Start. Code is CodeStartFailed or CodeStartTimeout.
 type StartError struct {
@@ -139,7 +139,7 @@ type process interface {
 // Backend is the single process for a Server, started on demand and Reaped
 // when nothing has been In flight for the Server's idle time.
 //
-// One mutex covers admission (Ensure, Acquire, Hold) and Reap, so a request
+// One mutex covers admission (ensure, Acquire, Hold) and Reap, so a request
 // either gets the running process before a Reap begins or waits for the old
 // process group to be gone and triggers a fresh Start. A Server never has two
 // Backends. A Start runs in its own goroutine without the mutex: callers that
@@ -167,8 +167,7 @@ type Backend struct {
 	fails      int       // the gate's exponent: failed Starts, and for a Resident also crashes
 	startedAt  time.Time // when the running process finished its Start
 	lastReason string
-	run        process // set while running
-	initResult json.RawMessage
+	run        process     // set while running
 	holds      int         // In flight items
 	idleTimer  *time.Timer // armed while running with no holds
 	idleGen    uint64      // invalidates a timer that already fired
@@ -211,18 +210,10 @@ func (b *Backend) NextID() jsonrpc.ID {
 	return id
 }
 
-// InitializeResult is the Backend's raw initialize result from the most
-// recent Start (nil before the first). It outlives the process.
-func (b *Backend) InitializeResult() json.RawMessage {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.initResult
-}
-
 // Status is a lock-free snapshot of the lifecycle, for /status and for a
 // Resident Server's auto-restart. While State is StateBackoff, LastError is
 // the failed Start's reason and RetryAt is when the gate next closes; a
-// Resident Server waits until RetryAt and then calls Ensure. Both are zero
+// Resident Server waits until RetryAt and then Starts again. Both are zero
 // outside backoff.
 //
 // PID is the running process's pid, 0 unless State is StateRunning. InFlight is
@@ -270,16 +261,16 @@ func (b *Backend) setStateLocked(s State) {
 	b.stateA.Store(int32(s))
 }
 
-// Ensure returns once a Backend process is running, starting one if needed.
+// ensure returns once a Backend process is running, starting one if needed.
 // A failed Start is a *StartError. It takes no hold: use Acquire when work is
 // about to be sent.
-func (b *Backend) Ensure(ctx context.Context) error {
+func (b *Backend) ensure(ctx context.Context) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.ensureLocked(ctx)
 }
 
-// Acquire is Ensure plus a hold taken under the same lock, so a Reap cannot
+// Acquire is ensure plus a hold taken under the same lock, so a Reap cannot
 // slip in between. Call release when the work is answered; it is idempotent.
 func (b *Backend) Acquire(ctx context.Context) (release func(), err error) {
 	b.mu.Lock()
@@ -331,7 +322,7 @@ type startRun struct {
 func (b *Backend) ensureLocked(ctx context.Context) error {
 	for {
 		if b.closed {
-			return ErrClosed
+			return errClosed
 		}
 		switch b.state {
 		case StateRunning:
@@ -391,7 +382,7 @@ func (b *Backend) runStart(run *startRun) {
 	b.mu.Lock()
 	if err == nil && b.closed {
 		p.kill()
-		err = ErrClosed
+		err = errClosed
 	}
 	if err != nil {
 		b.starting = nil
@@ -415,7 +406,7 @@ func (b *Backend) runStart(run *startRun) {
 	b.startedAt = time.Now()
 	b.retryAt.Store(0)
 	b.lastErr.Store(nil)
-	b.run, b.initResult = p, result
+	b.run = p
 	b.pidA.Store(int64(p.pid()))
 	go b.readLoop(p)
 	// The state stays starting while OnStart runs without the lock, so it can
@@ -542,8 +533,8 @@ func (b *Backend) Run() {
 func (b *Backend) residentLoop(done chan struct{}) {
 	defer close(done)
 	for {
-		if err := b.Ensure(context.Background()); err != nil {
-			if errors.Is(err, ErrClosed) {
+		if err := b.ensure(context.Background()); err != nil {
+			if errors.Is(err, errClosed) {
 				return
 			}
 			b.waitGate()
@@ -577,7 +568,7 @@ func (b *Backend) Send(ctx context.Context, msg jsonrpc.Message) error {
 	p := b.run
 	b.mu.Unlock()
 	if p == nil {
-		return ErrNotRunning
+		return errNotRunning
 	}
 	return p.Write(ctx, msg)
 }
